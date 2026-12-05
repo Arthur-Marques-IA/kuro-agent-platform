@@ -20,7 +20,10 @@ Aqui não entram as mudanças internas; essas ficam no histórico do git.
 
 ---
 
-## Não lançada
+## 0.5.0 — 2026-12-05
+
+Promover um agente passa a ter prévia (no console, na CLI e no MCP), e a promoção e a restauração
+pelo MCP deixam de depender da janela de confirmação do cliente.
 
 ### Ação necessária
 
@@ -68,6 +71,8 @@ Aqui não entram as mudanças internas; essas ficam no histórico do git.
    tools `agent_promote` e `agent_rollback` passam a mostrar o parâmetro `confirm`, `chat` ganha
    `events` e `context`, e aparece `agent_replace_text`. Sem migração nem variável nova. O console
    desta versão precisa do serviço desta versão (usa a rota de prévia).
+2. Confira: `kuro health --json` mostra `"version": "0.5.0"` e
+   `kuro --json agents promote <agente>-draft --to <agente> --dry-run` devolve a prévia sem gravar.
 
 ---
 
