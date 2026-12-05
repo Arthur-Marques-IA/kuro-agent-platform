@@ -215,8 +215,34 @@ export interface paths {
          *     É o fluxo draft → prod: quem integra chama sempre `r8`; as mudanças são
          *     feitas e avaliadas (`kuro eval`) em `r8-draft`, e só então promovidas. Para
          *     criar o draft, promova ao contrário: `r8` → `r8-draft`.
+         *
+         *     Com `expect` (o `state_hash` de `GET .../promote/preview`), só grava se a origem
+         *     e o destino ainda são os da prévia; senão, 409.
          */
         post: operations["promote_agent_agents__agent_type__promote_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/agents/{agent_type}/promote/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Preview Promotion
+         * @description O que a promoção de `agent_type` para `to` mudaria, sem gravar: a direção, os campos,
+         *     o diff do prompt, as regras de feedback e os avisos — o principal, o destino ter sido
+         *     alterado depois da origem (direção invertida). É o que o console, a CLI e o MCP mostram
+         *     antes de promover.
+         */
+        get: operations["preview_promotion_agents__agent_type__promote_preview_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1647,6 +1673,8 @@ export interface components {
         AgentDefinitionOut: {
             /** Agent Type */
             agent_type: string;
+            /** Agent Version */
+            agent_version?: number | null;
             /**
              * Checks
              * @default []
@@ -3077,6 +3105,8 @@ export interface components {
         };
         /** PromoteIn */
         PromoteIn: {
+            /** Expect */
+            expect?: string | null;
             /** To */
             to: string;
         };
@@ -3093,6 +3123,34 @@ export interface components {
             source_version: number;
             /** Unchanged */
             unchanged: boolean;
+        };
+        /**
+         * PromotePreviewOut
+         * @description O que `POST /agents/{t}/promote` faria agora, sem gravar.
+         */
+        PromotePreviewOut: {
+            /** Changed */
+            changed: string[];
+            /** Direction */
+            direction: string;
+            /** Feedback Rules */
+            feedback_rules: {
+                [key: string]: string[];
+            };
+            /** Prompt Diff */
+            prompt_diff: string | null;
+            /** Source */
+            source: {
+                [key: string]: unknown;
+            };
+            /** State Hash */
+            state_hash: string;
+            /** Target */
+            target: {
+                [key: string]: unknown;
+            };
+            /** Warnings */
+            warnings: string[];
         };
         /** PromptVersionOut */
         PromptVersionOut: {
@@ -4481,6 +4539,11 @@ export interface components {
         };
         /** RevisionOut */
         agent_service__api__agents_routes__RevisionOut: {
+            /**
+             * Changed
+             * @default []
+             */
+            changed: string[];
             /** Config */
             config: {
                 [key: string]: unknown;
@@ -5060,6 +5123,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PromoteOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_promotion_agents__agent_type__promote_preview_get: {
+        parameters: {
+            query: {
+                to: string;
+            };
+            header?: never;
+            path: {
+                agent_type: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PromotePreviewOut"];
                 };
             };
             /** @description Validation Error */
