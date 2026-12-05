@@ -75,7 +75,7 @@ def editable(definition: dict[str, Any]) -> dict[str, Any]:
 
 def _render_list(agents: list[dict[str, Any]]) -> None:
     table = Table(show_edge=False, header_style="bold")
-    for column in ("agent_type", "nome", "modelo", "tools", "conhecimento", "prompt"):
+    for column in ("agent_type", "nome", "modelo", "tools", "conhecimento", "prompt", "config"):
         table.add_column(column)
     for a in agents:
         model = f"{a['model_provider'] or 'padrão'}/{a['model_id'] or 'padrão'}"
@@ -87,8 +87,15 @@ def _render_list(agents: list[dict[str, Any]]) -> None:
             ", ".join(a["tools"]) or "—",
             a.get("knowledge_collection") or "—",
             f"v{a['prompt_version']}",
+            _config_version(a),
         )
     console.print(table)
+    console.print("[dim]prompt = versão das instructions · config = revisão da configuração inteira (a dos runs)[/]")
+
+
+def _config_version(a: dict[str, Any]) -> str:
+    """A revisão da configuração, ou — enquanto a atual não foi registrada (nunca rodou)."""
+    return f"v{a['agent_version']}" if a.get("agent_version") else "—"
 
 
 def _render_agent(a: dict[str, Any]) -> None:
@@ -99,7 +106,7 @@ def _render_agent(a: dict[str, Any]) -> None:
         f" · credencial: {a.get('model_credential_id') or 'padrão do provedor'}",
         f"memória: {a['memory_backend']} · histórico: {a['num_history_runs']} runs"
         + (f" (até {a['history_tool_calls']} tools antigas)" if a.get("history_tool_calls") is not None else "")
-        + f" · prompt v{a['prompt_version']}",
+        + f" · prompt v{a['prompt_version']} · config {_config_version(a)}",
         f"tools: {', '.join(a['tools']) or '—'}",
         f"base de conhecimento: {a.get('knowledge_collection') or '—'}",
     ]
@@ -296,6 +303,55 @@ def set_fields(
     )
 
 
+def replace_in_instructions(instructions: list[str], old: str, new: str) -> list[str]:
+    """Troca `old` por `new` nas instructions, exigindo que `old` apareça uma vez só.
+
+    Zero ocorrências é texto que mudou ou foi copiado errado; mais de uma é ambíguo —
+    nos dois casos trocar seria mexer num prompt de produção às cegas, então recusa
+    (`ValueError`) e diz quantas achou. O trecho tem de caber num item da lista."""
+    if not old:
+        raise ValueError("o trecho a substituir não pode ser vazio")
+    if old == new:
+        raise ValueError("o trecho novo é igual ao antigo: nada a trocar")
+    total = sum(item.count(old) for item in instructions)
+    if total == 0:
+        raise ValueError(
+            "o trecho não aparece nas instructions (confira espaços, quebras de linha e acentos; "
+            "ele precisa estar inteiro dentro de um item da lista)"
+        )
+    if total > 1:
+        raise ValueError(f"o trecho aparece {total} vezes: inclua mais texto em volta até ele ser único")
+    return [item.replace(old, new) for item in instructions]
+
+
+@app.command("replace")
+def replace_text(
+    ctx: typer.Context,
+    agent_type: str,
+    old: str = typer.Option(..., "--old", help="O trecho exato a trocar (tem de aparecer uma vez só)."),
+    new: str = typer.Option(..., "--new", help="O texto que entra no lugar (vazio apaga o trecho)."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Valida no servidor sem gravar."),
+) -> None:
+    """Troca um trecho das instructions sem reenviar o prompt inteiro.
+
+    Recusa se o trecho não aparecer exatamente uma vez. Vira uma versão nova do prompt."""
+    st = state(ctx)
+    current = call(st, st.client.get_agent, agent_type)
+    try:
+        instructions = replace_in_instructions(current["instructions"], old, new)
+    except ValueError as exc:
+        fail(st, str(exc), EXIT_USAGE)
+    result = call(st, st.client.update_agent, agent_type, {"instructions": instructions}, dry_run=dry_run)
+    emit(
+        st,
+        result,
+        lambda a: console.print(
+            f"[green]✓[/] {a['agent_type']}: trecho {'validado (nada gravado)' if dry_run else 'trocado'} "
+            f"(prompt v{a['prompt_version']})"
+        ),
+    )
+
+
 @app.command("edit")
 def edit_agent(ctx: typer.Context, agent_type: str) -> None:
     """Abre a definição no seu editor ($EDITOR) e salva o que mudar."""
@@ -331,7 +387,7 @@ def versions(ctx: typer.Context, agent_type: str) -> None:
 
 def _render_revisions(revisions: list[dict[str, Any]]) -> None:
     table = Table(show_edge=False, header_style="bold")
-    for column in ("versão", "hash", "modelo", "tools", "regras", "prompt", "criada em"):
+    for column in ("config", "hash", "mudou", "modelo", "tools", "regras", "prompt", "criada em"):
         table.add_column(column)
     for r in revisions:
         c = r["config"]
@@ -339,6 +395,7 @@ def _render_revisions(revisions: list[dict[str, Any]]) -> None:
         table.add_row(
             f"v{r['version']}{marker}",
             r["config_hash"],
+            ", ".join(r.get("changed") or []) or "—",
             f"{c.get('model_provider')}/{c.get('model_id')}",
             ", ".join(t["tool_name"] for t in c.get("tools") or []) or "—",
             str(len(c.get("feedback_rules") or [])),
@@ -368,35 +425,59 @@ def revisions(
     emit(st, call(st, st.client.agent_revisions, agent_type), _render_revisions)
 
 
+def _render_promote_preview(p: dict[str, Any]) -> None:
+    console.print(f"[bold]{p['direction']}[/]", highlight=False)
+    for warning in p["warnings"]:
+        console.print(f"[yellow]⚠ {warning}[/]", highlight=False)
+    console.print(f"muda: {', '.join(p['changed']) or 'nada'}", highlight=False)
+    for sign, key in (("-", "removed"), ("+", "added")):
+        for rule in p["feedback_rules"][key]:
+            console.print(f"  regra {sign} {rule}", highlight=False, markup=False)
+    if p["prompt_diff"]:
+        console.print(p["prompt_diff"], highlight=False, markup=False)
+
+
 @app.command("promote")
 def promote(
     ctx: typer.Context,
     agent_type: str = typer.Argument(..., help="Origem, ex.: r8-draft."),
     to: str = typer.Option(..., "--to", help="Destino, ex.: r8 (criado se não existir)."),
     yes: bool = typer.Option(False, "--yes", "-y", help="Não pede confirmação (obrigatório sem TTY)."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Só mostra o que mudaria (direção, campos, diff, avisos)."),
 ) -> None:
     """Copia a configuração de um agente para outro: o fluxo draft → prod.
 
     Vão instructions, modelo, tools, schema, collection, dependências e regras de
     feedback; o nome do destino fica. Para criar o draft, promova ao contrário:
-    `kuro agents promote r8 --to r8-draft`. Rode `kuro eval` antes."""
+    `kuro agents promote r8 --to r8-draft`. Rode `kuro eval` antes.
+
+    Antes de perguntar, mostra a prévia: a direção, o que muda e o aviso quando o
+    destino foi alterado depois da origem. `--dry-run` para só ver a prévia."""
     st = state(ctx)
+    if dry_run:
+        emit(st, call(st, st.client.promote_preview, agent_type, to), _render_promote_preview)
+        return
+    expect = None
     if not yes:
         if not st.interactive:
             fail(st, "confirme com --yes para promover sem TTY", EXIT_USAGE)
+        preview = call(st, st.client.promote_preview, agent_type, to)
+        _render_promote_preview(preview)
         if not typer.confirm(f"Copiar a configuração de {agent_type!r} para {to!r}?"):
             raise typer.Exit()
-    result = call(st, st.client.promote_agent, agent_type, to)
+        expect = preview["state_hash"]  # grava só o que a pessoa acabou de ver
+    result = call(st, st.client.promote_agent, agent_type, to, expect=expect)
 
     def render(r: dict[str, Any]) -> None:
         if r["unchanged"]:
             console.print(
-                f"[dim]{to} já está na mesma configuração de {agent_type} (v{r['agent_version']}) — nada a fazer[/]"
+                f"[dim]{to} já está na mesma configuração de {agent_type} (config v{r['agent_version']}) — nada a fazer[/]"
             )
             return
-        before = f"v{r['previous_version']}" if r["previous_version"] else "novo"
+        before = f"config v{r['previous_version']}" if r["previous_version"] else "novo"
         console.print(
-            f"[green]✓[/] {to}: {before} → v{r['agent_version']} (configuração de {agent_type} v{r['source_version']})"
+            f"[green]✓[/] {to}: {before} → config v{r['agent_version']} (a de {agent_type} config v{r['source_version']}) "
+            f"· prompt v{r['agent']['prompt_version']}"
         )
 
     emit(st, result, render)

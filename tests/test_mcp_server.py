@@ -89,7 +89,9 @@ async def test_lists_tools_with_annotations_and_hides_confirmation_from_schema(a
     assert {"agents_list", "chat", "eval", "agent_delete", "agent_promote", "runs_list"} <= set(tools)
     # Não existe parâmetro que o modelo preencha para se autoconfirmar.
     assert set(tools["agent_delete"].input_schema["properties"]) == {"agent_type"}
-    assert set(tools["agent_promote"].input_schema["properties"]) == {"source", "to"}
+    # Promover e restaurar são a exceção: prévia + `confirm`, com a pergunta feita pelo agente na conversa.
+    assert set(tools["agent_rollback"].input_schema["properties"]) == {"agent_type", "version", "confirm"}
+    assert set(tools["agent_promote"].input_schema["properties"]) == {"source", "to", "confirm"}
     assert tools["agents_list"].annotations.read_only_hint is True
     # `destructive_hint=False` significa "só acrescenta": quem sobrescreve ou apaga é True.
     for name in (
@@ -165,87 +167,206 @@ async def test_client_without_elicitation_cannot_delete(api, mode):
     assert _mutations(calls) == []
 
 
-@MODES
-async def test_promote_asks_and_posts(api, mode):
+PREVIEW = {
+    "direction": "r8-draft → r8",
+    "source": {"agent_type": "r8-draft", "prompt_version": 3, "updated_at": "2026-11-26T10:00:00Z"},
+    "target": {"agent_type": "r8", "exists": True, "prompt_version": 2, "updated_at": "2026-11-20T10:00:00Z"},
+    "changed": ["instructions"],
+    "prompt_diff": "--- r8 (hoje)\n+++ r8 (depois, igual a r8-draft)\n+Regra nova.",
+    "feedback_rules": {"removed": [], "added": []},
+    "warnings": [],
+    "state_hash": "abc123def456",
+}
+
+
+def _promote_routes(routes, preview=PREVIEW):
+    def promote(request):
+        if json.loads(request.content).get("expect") != preview["state_hash"]:
+            return httpx.Response(409, json={"detail": "mudou desde a prévia"})
+        return httpx.Response(200, json={"unchanged": False, "agent_version": 4})
+
+    routes[("GET", "/agents/r8-draft/promote/preview")] = httpx.Response(200, json=preview)
+    routes[("POST", "/agents/r8-draft/promote")] = promote
+
+
+async def test_promote_without_confirm_only_previews(api):
+    """Sem janela de elicitation: o cliente não declara nada e a prévia sai mesmo assim."""
     server, routes, calls = api
-    routes[("POST", "/agents/r8-draft/promote")] = httpx.Response(200, json={"unchanged": False, "agent_version": 4})
-    callback, asked = _answer("accept")
-    async with McpClient(server, mode=mode, elicitation_callback=callback) as mcp:
+    _promote_routes(routes)
+    async with McpClient(server) as mcp:
         result = await mcp.call_tool("agent_promote", {"source": "r8-draft", "to": "r8"})
     assert not result.is_error, _text(result)
-    assert "'r8'" in asked[0]
-    assert json.loads(calls[-1].content) == {"to": "r8"}
-
-
-@MODES
-async def test_rollback_to_identical_version_does_not_ask(api, mode):
-    server, routes, calls = api
-    routes[("GET", "/agents/suporte/versions")] = httpx.Response(
-        200, json=[{"version": 1, "instructions": ["Seja breve."]}]
-    )
-    routes[("GET", "/agents/suporte")] = httpx.Response(200, json=AGENT)
-    callback, asked = _answer("accept")
-    async with McpClient(server, mode=mode, elicitation_callback=callback) as mcp:
-        result = await mcp.call_tool("agent_rollback", {"agent_type": "suporte", "version": 1})
-    assert _data(result)["unchanged"] is True
-    assert asked == []
+    data = _data(result)
+    assert data["promoted"] is False and data["direction"] == "r8-draft → r8"
+    assert data["changed"] == ["instructions"] and "+Regra nova." in data["prompt_diff"]
+    assert data["confirm"] == "abc123def456" and "state_hash" not in data
+    assert calls[-1].url.params["to"] == "r8"
     assert _mutations(calls) == []
 
 
-@MODES
-async def test_rollback_never_writes_without_asking_even_if_prompt_changed(api, mode):
-    """O resolver viu o prompt igual e não perguntou; até o corpo rodar, alguém mudou o
-    prompt. Gravar agora seria restaurar sem confirmação — tem de recusar."""
+async def test_promote_with_confirm_posts_the_code_as_expect(api):
     server, routes, calls = api
-    routes[("GET", "/agents/suporte/versions")] = httpx.Response(
-        200, json=[{"version": 1, "instructions": ["Seja breve."]}]
-    )
-    reads = {"n": 0}
+    _promote_routes(routes)
+    async with McpClient(server) as mcp:
+        code = _data(await mcp.call_tool("agent_promote", {"source": "r8-draft", "to": "r8"}))["confirm"]
+        result = await mcp.call_tool("agent_promote", {"source": "r8-draft", "to": "r8", "confirm": code})
+    assert not result.is_error, _text(result)
+    assert _mutations(calls) == ["POST /agents/r8-draft/promote"]
+    assert json.loads(calls[-1].content) == {"to": "r8", "expect": code}
 
-    def agent(request):
-        # 1ª leitura (resolver): prompt igual à v1. Depois (corpo da tool): já mudou.
-        reads["n"] += 1
-        return httpx.Response(200, json=AGENT if reads["n"] == 1 else {**AGENT, "instructions": ["Outro texto."]})
 
-    routes[("GET", "/agents/suporte")] = agent
+async def test_promote_preview_keeps_an_r6_sized_diff_whole_and_flags_a_cut_one(api):
+    server, routes, calls = api
+    r6 = "\n".join(f"+Regra {i}: " + "x" * 80 for i in range(100))  # ~9 mil caracteres: cabe inteiro
+    _promote_routes(routes, {**PREVIEW, "prompt_diff": r6, "warnings": ["'r8' foi alterado DEPOIS"]})
+    async with McpClient(server) as mcp:
+        whole = _data(await mcp.call_tool("agent_promote", {"source": "r8-draft", "to": "r8"}))
+        _promote_routes(routes, {**PREVIEW, "prompt_diff": "x" * 40_000})
+        cut = _data(await mcp.call_tool("agent_promote", {"source": "r8-draft", "to": "r8"}))
+    assert whole["prompt_diff"] == r6 and whole["prompt_diff_truncated"] is False
+    assert whole["warnings"] == ["'r8' foi alterado DEPOIS"] and "cortado" not in whole["next"]
+    assert cut["prompt_diff_truncated"] is True and len(cut["prompt_diff"]) < 13_000
+    assert "só parte" in cut["next"].replace("\n", " ")
+
+
+async def test_promote_refuses_when_the_service_says_the_state_changed(api):
+    """O serviço responde 409 ao `expect` vencido (ou inventado): a tool pede prévia nova."""
+    server, routes, calls = api
+    _promote_routes(routes)
+    async with McpClient(server) as mcp:
+        stale = await mcp.call_tool("agent_promote", {"source": "r8-draft", "to": "r8", "confirm": "sim"})
+    assert stale.is_error and "prévia" in _text(stale)
+
+
+async def test_replace_text_sends_only_the_changed_prompt_and_returns_the_context(api):
+    server, routes, calls = api
+    longo = {**AGENT, "instructions": ["Cabeçalho. " + "x" * 500, "Escopo: quitacao. " + "y" * 500]}
+    routes[("GET", "/agents/suporte")] = httpx.Response(200, json=longo)
+    routes[("PUT", "/agents/suporte")] = httpx.Response(200, json={**longo, "prompt_version": 3})
+    async with McpClient(server) as mcp:
+        result = await mcp.call_tool(
+            "agent_replace_text",
+            {"agent_type": "suporte", "old_text": "Escopo: quitacao.", "new_text": "Escopo: quitacao_promo."},
+        )
+    assert not result.is_error, _text(result)
+    data = _data(result)
+    sent = json.loads(calls[-1].content)["instructions"]
+    assert sent[0] == longo["instructions"][0] and sent[1].startswith("Escopo: quitacao_promo. yyy")
+    assert data["instruction_index"] == 1 and "quitacao_promo" in data["context"]
+    assert data["chars_after"] - data["chars_before"] == len("_promo")
+    assert len(json.dumps(data)) < 1000, "a resposta não devolve o prompt inteiro"
+
+
+async def test_replace_text_context_is_where_the_old_text_was(api):
+    """O texto novo já existe antes, em outro ponto do item: o entorno é o do trecho trocado."""
+    server, routes, calls = api
+    item = "promo no começo. " + "a" * 400 + " Escopo: quitacao. " + "b" * 400
+    routes[("GET", "/agents/suporte")] = httpx.Response(200, json={**AGENT, "instructions": [item]})
+    routes[("PUT", "/agents/suporte")] = httpx.Response(200, json={**AGENT, "prompt_version": 3})
+    async with McpClient(server) as mcp:
+        data = _data(
+            await mcp.call_tool(
+                "agent_replace_text", {"agent_type": "suporte", "old_text": "Escopo: quitacao.", "new_text": "promo"}
+            )
+        )
+    assert "aaa promo bbb" in data["context"] and "promo no começo" not in data["context"]
+
+
+@pytest.mark.parametrize(
+    "old, why", [("não existe", "não aparece"), ("x", "vezes"), ("", "vazio")], ids=["ausente", "ambíguo", "vazio"]
+)
+async def test_replace_text_refuses_unless_the_text_is_unique(api, old, why):
+    server, routes, calls = api
+    routes[("GET", "/agents/suporte")] = httpx.Response(200, json={**AGENT, "instructions": ["xx", "Seja breve."]})
     routes[("PUT", "/agents/suporte")] = httpx.Response(200, json=AGENT)
-    callback, asked = _answer("accept")
-    async with McpClient(server, mode=mode, elicitation_callback=callback) as mcp:
-        result = await mcp.call_tool("agent_rollback", {"agent_type": "suporte", "version": 1})
-    assert reads["n"] >= 2, "o cenário precisa que o corpo leia depois do resolver"
-    assert asked == []
-    assert result.is_error and "mudou" in _text(result)
+    async with McpClient(server) as mcp:
+        result = await mcp.call_tool("agent_replace_text", {"agent_type": "suporte", "old_text": old, "new_text": "z"})
+    assert result.is_error and why in _text(result)
     assert _mutations(calls) == []
 
 
-@MODES
-async def test_rollback_asks_then_restores(api, mode):
+async def test_chat_forwards_structured_input_like_the_integration_does(api):
+    """O caso do R6: contexto em blocos + eventos, sem `message`."""
     server, routes, calls = api
-    routes[("GET", "/agents/suporte/versions")] = httpx.Response(
-        200, json=[{"version": 1, "instructions": ["Antigo."]}]
+    routes[("GET", "/agents/suporte")] = httpx.Response(200, json={**AGENT, "dependency_fields": []})
+    routes[("POST", "/chat/stream")] = httpx.Response(
+        200, content=_sse(("run", {"run_id": "r1"}), ("delta", {"content": "ok"}), ("done", {}))
     )
+    events = [{"role": "contact", "content": "quero quitar", "at": "2026-11-26T10:00:00-03:00"}]
+    context = [{"key": "divida", "title": "Dívida", "content": "R$ 900", "volatile": True}]
+    async with McpClient(server) as mcp:
+        result = await mcp.call_tool("chat", {"agent_type": "suporte", "events": events, "context": context})
+        empty = await mcp.call_tool("chat", {"agent_type": "suporte"})
+    assert not result.is_error, _text(result)
+    body = json.loads(next(c for c in calls if c.url.path == "/chat/stream").content)
+    assert body["events"] == events and body["context"] == context
+    assert "message" not in body and body["dry_run"] is True
+    assert empty.is_error and "message" in _text(empty)
+
+
+def _rollback_routes(routes, old=("Antigo.",)):
+    routes[("GET", "/agents/suporte/versions")] = httpx.Response(200, json=[{"version": 1, "instructions": list(old)}])
     routes[("GET", "/agents/suporte")] = httpx.Response(200, json=AGENT)
     routes[("PUT", "/agents/suporte")] = httpx.Response(
-        200, json={**AGENT, "instructions": ["Antigo."], "prompt_version": 3}
+        200, json={**AGENT, "instructions": list(old), "prompt_version": 3}
     )
-    callback, asked = _answer("accept")
-    async with McpClient(server, mode=mode, elicitation_callback=callback) as mcp:
+
+
+async def test_rollback_to_identical_version_is_unchanged(api):
+    server, routes, calls = api
+    _rollback_routes(routes, old=("Seja breve.",))
+    async with McpClient(server) as mcp:
+        result = await mcp.call_tool("agent_rollback", {"agent_type": "suporte", "version": 1})
+    assert _data(result)["unchanged"] is True
+    assert _mutations(calls) == []
+
+
+async def test_rollback_without_confirm_only_previews(api):
+    """Sem janela de elicitation: o cliente não declara nada e a prévia sai mesmo assim."""
+    server, routes, calls = api
+    _rollback_routes(routes)
+    async with McpClient(server) as mcp:
         result = await mcp.call_tool("agent_rollback", {"agent_type": "suporte", "version": 1})
     assert not result.is_error, _text(result)
-    assert len(asked) == 1 and "Antigo." in asked[0]
+    data = _data(result)
+    assert data["restored"] is False and data["confirm"]
+    assert "-Seja breve." in data["prompt_diff"] and "+Antigo." in data["prompt_diff"]
+    assert _mutations(calls) == []
+
+
+async def test_rollback_with_confirm_restores(api):
+    server, routes, calls = api
+    _rollback_routes(routes)
+    async with McpClient(server) as mcp:
+        code = _data(await mcp.call_tool("agent_rollback", {"agent_type": "suporte", "version": 1}))["confirm"]
+        result = await mcp.call_tool("agent_rollback", {"agent_type": "suporte", "version": 1, "confirm": code})
+    assert not result.is_error, _text(result)
     assert _mutations(calls) == ["PUT /agents/suporte"]
     assert json.loads(calls[-1].content) == {"instructions": ["Antigo."]}
 
 
-@MODES
-async def test_rollback_unknown_version_explains(api, mode):
+async def test_rollback_refuses_confirm_when_prompt_changed_after_preview(api):
+    """A pessoa viu um diff; até a confirmação, alguém mudou o prompt. Gravar agora seria
+    restaurar por cima de algo que ela não viu — tem de recusar."""
+    server, routes, calls = api
+    _rollback_routes(routes)
+    async with McpClient(server) as mcp:
+        code = _data(await mcp.call_tool("agent_rollback", {"agent_type": "suporte", "version": 1}))["confirm"]
+        routes[("GET", "/agents/suporte")] = httpx.Response(200, json={**AGENT, "instructions": ["Outro texto."]})
+        result = await mcp.call_tool("agent_rollback", {"agent_type": "suporte", "version": 1, "confirm": code})
+        invented = await mcp.call_tool("agent_rollback", {"agent_type": "suporte", "version": 1, "confirm": "sim"})
+    assert result.is_error and "mudou" in _text(result)
+    assert invented.is_error
+    assert _mutations(calls) == []
+
+
+async def test_rollback_unknown_version_explains(api):
     server, routes, calls = api
     routes[("GET", "/agents/suporte/versions")] = httpx.Response(200, json=[{"version": 1, "instructions": ["a"]}])
-    callback, asked = _answer("accept")
-    async with McpClient(server, mode=mode, elicitation_callback=callback) as mcp:
+    async with McpClient(server) as mcp:
         result = await mcp.call_tool("agent_rollback", {"agent_type": "suporte", "version": 7})
     assert result.is_error and "disponíveis: v1" in _text(result)
-    assert asked == [] and _mutations(calls) == []
+    assert _mutations(calls) == []
 
 
 def _sse(*events: tuple[str, dict]) -> bytes:

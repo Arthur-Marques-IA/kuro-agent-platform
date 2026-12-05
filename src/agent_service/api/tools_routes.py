@@ -33,7 +33,13 @@ from agent_service.tools.api_tool import (
     suggest_side_effect,
     validate_api_config,
 )
-from agent_service.tools.crypto import SECRET_AUTH_FIELDS, SECRET_HEADER_RE, is_encrypted, secrets_at_rest
+from agent_service.tools.crypto import (
+    SECRET_AUTH_FIELDS,
+    SECRET_HEADER_RE,
+    is_encrypted,
+    secrets_at_rest,
+    decrypt_for_hash,
+)
 from agent_service.tools.catalog import BuiltinConfigError, list_builtin_catalog, validate_builtin_config
 from agent_service.tools.invoke import ToolUnavailableError
 from agent_service.tools.invoke import invoke_tool as run_tool
@@ -357,7 +363,33 @@ def update_tool(tool_name: str, body: ToolUpdateIn) -> dict[str, Any]:
         enabled=body.enabled,
         **({"side_effect": body.side_effect} if "side_effect" in body.model_fields_set else {}),
     )
-    return _row_out(updated, warn=True)
+    out = _row_out(updated, warn=True)
+    out["warnings"] = [*out["warnings"], *_in_use_warning(current, updated)]
+    return out
+
+
+def _in_use_warning(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
+    """A tool é uma só para todos os agentes: mudar a config, a descrição ou o `enabled`
+    dela muda na hora o comportamento de quem a usa — inclusive o agente de produção de um
+    draft que se queria testar — e cada um ganha uma revisão nova sem passar por promoção.
+    Não impede (é o único jeito de mudar a tool); avisa, com os nomes."""
+
+    def behavior(row: dict[str, Any]) -> tuple[Any, Any, Any]:
+        # Como em `agents/versions.py`: do texto plano, porque o segredo cifrado muda a cada gravação.
+        config = decrypt_for_hash(row["config"]) if row["kind"] == "api" else row["config"]
+        return config, row.get("description"), row["enabled"]
+
+    if behavior(before) == behavior(after):
+        return []
+    using = sorted(d["agent_type"] for d in list_agent_definitions() if after["tool_name"] in (d["tools"] or []))
+    if not using:
+        return []
+    return [
+        f"A tool {after['tool_name']!r} é usada por: {', '.join(using)}. A mudança já vale para todos eles "
+        "(cada um ganhou uma revisão de configuração nova), sem passar por draft nem promoção. Para testar "
+        "antes, use no draft uma cópia da tool com outro nome — e, antes de promover, aplique a mudança na "
+        "tool original e volte o draft para ela: a promoção copia a lista de tools, e levaria a cópia para a produção."
+    ]
 
 
 def _check_agents_declare_dependencies(tool_name: str, config: dict[str, Any]) -> None:

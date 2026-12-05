@@ -20,6 +20,57 @@ Aqui não entram as mudanças internas; essas ficam no histórico do git.
 
 ---
 
+## Não lançada
+
+### Ação necessária
+
+1. **`agent_promote` e `agent_rollback` do MCP deixaram de pedir confirmação pela janela do
+   cliente (elicitation) e passaram a ser em dois passos.** Alguns clientes declaravam elicitation
+   e devolviam "recusada" sem mostrar janela, e a promoção só saía pelo console. Agora a primeira
+   chamada devolve a prévia (na promoção: `direction`, `changed`, `prompt_diff`, `feedback_rules`,
+   `warnings`; na restauração: `prompt_diff`) e um código `confirm`; o agente mostra à pessoa,
+   pergunta, e chama de novo com o código. **O que fazer:** nada no serviço. Saiba que a pergunta
+   agora depende de o agente segui-la; para a garantia antiga, use a CLI ou o console. Remover
+   (agente, tool, conversa, documento, site, nota de feedback) continua com a confirmação do cliente. Ver
+   [mcp.md](mcp.md#confirmação-do-usuário).
+
+2. **Alterar uma tool em uso passa a devolver um aviso.** `PUT /tools/{nome}` (e `kuro tools set`,
+   `tools apply`, `tool_apply`) que mude a config, a descrição ou o `enabled` de uma tool usada por
+   algum agente traz em `warnings` os agentes atingidos: a mudança vale para todos na hora, draft e
+   produção. Nada é bloqueado. **O que fazer:** se você trata `warnings` não vazio como falha, passe a
+   aceitar este aviso.
+3. **O texto do 401 mudou.** A resposta sem chave agora diz também que, se a chave foi enviada, ela
+   não chegou ao serviço (chave errada dá 403). **O que fazer:** nada, a menos que você compare o
+   `detail` por igualdade.
+
+### Novo
+
+- **Prévia da promoção**: `GET /agents/{t}/promote/preview?to=` devolve, sem gravar, a direção, os
+  campos que mudam, o diff do prompt, as regras de feedback que o destino perde e ganha, os avisos e
+  um `state_hash`. O aviso principal é o de destino alterado depois da origem (ex.: `r8` → `r8-draft`
+  por cima de um draft já editado). O console mostra a prévia no diálogo de promover, a CLI antes
+  de perguntar (`kuro agents promote ... --dry-run` só mostra) e o MCP na primeira chamada.
+- **`expect` no promote**: `POST /agents/{t}/promote` aceita `expect` com o `state_hash` da prévia e
+  responde 409 se a origem ou o destino mudou desde então. Sem `expect`, nada muda.
+- **`agent_version` na definição do agente**: `GET /agents` e `GET /agents/{t}` trazem, ao lado de
+  `prompt_version`, a revisão da configuração inteira (o número de cada run), ou `null` enquanto a
+  configuração atual não rodou. `kuro agents list` ganhou a coluna `config` e o console, o selo.
+- **`changed` nas revisões**: `GET /agents/{t}/revisions` diz em que campos cada revisão difere da
+  anterior (`instructions`, `tools`, `model_id`, `feedback_rules`...). Coluna `mudou` na CLI.
+- **Trocar um trecho do prompt**: `kuro agents replace <agente> --old ... --new ...` e a tool MCP
+  `agent_replace_text`, que recusam se o trecho não aparecer exatamente uma vez. Ver [cli.md](cli.md).
+- **`events` e `context` no `chat` do MCP**: a entrada estruturada do `/chat`, para testar um agente
+  do jeito que a integração dele chama. Ver [mcp.md](mcp.md#testar-como-a-integração-chama).
+
+### Como atualizar
+
+1. Rebuild do serviço e do console (`docker compose up -d --build`) e reconexão do cliente MCP: as
+   tools `agent_promote` e `agent_rollback` passam a mostrar o parâmetro `confirm`, `chat` ganha
+   `events` e `context`, e aparece `agent_replace_text`. Sem migração nem variável nova. O console
+   desta versão precisa do serviço desta versão (usa a rota de prévia).
+
+---
+
 ## 0.4.0 — 2026-11-16
 
 O contexto da entrada estruturada vira estado da sessão: o modelo o lê uma vez por turno, no

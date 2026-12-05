@@ -31,8 +31,17 @@ serviço também atende o MCP em `/mcp`. Diferenças que importam:
 - pelo SSH e pela URL o MCP roda no servidor: `document_file`, `cases_file`, `rules_file` e o `file`
   de `collection_add` são recusados — mande o conteúdo inline (`document`, `cases`, `rules`, `text`);
 - `chat` não reaproveita a sessão da CLI, então repasse o `session_id` que ele devolve;
-- remover, restaurar e promover pedem confirmação à pessoa. Não tente contornar: se o
-  cliente não suportar, a tool devolve o comando da CLI para a pessoa rodar.
+- remover pede confirmação à pessoa pelo cliente. Não tente contornar: se o
+  cliente não suportar, a tool devolve o comando da CLI para a pessoa rodar;
+- `chat` aceita `events` e `context` (a entrada estruturada do `/chat`), e `agent_replace_text`
+  troca um trecho do prompt sem reenviar tudo;
+- `prompt_version` (só as instructions) e `agent_version` (a configuração inteira, a dos runs) são
+  contadores diferentes: os dois vêm em `agents_list`/`agent_get`;
+- alterar uma tool muda na hora todos os agentes que a usam (draft e produção): a resposta traz
+  `warnings` com os nomes;
+- `agent_promote` e `agent_rollback` são em dois passos: sem `confirm` devolvem a prévia
+  (o que muda, avisos) e um código. Mostre a prévia à pessoa, pergunte, e só com o sim
+  dela chame de novo com o `confirm`. Nunca confirme por conta própria.
 
 ## Convenções
 
@@ -55,6 +64,7 @@ kuro --json agents apply -f suporte.json                  # cria ou atualiza (ta
 kuro --json agents apply -f agentes/ --dry-run            # diretório: um JSON por agente; valida no servidor sem gravar
 kuro --json agents export -o agentes/                     # um <agent_type>.json por agente (sem os seed)
 kuro --json agents set suporte num_history_runs=5 tools='["calculator"]'   # altera só esses campos
+kuro --json agents replace suporte --old "frase antiga" --new "frase nova"   # troca um trecho do prompt (tem de ser único)
 kuro --json agents versions suporte
 kuro --json agents rollback suporte 3 --yes                # reaplica as instructions da v3 (vira uma versão nova)
 kuro --json agents revisions suporte                      # versões da configuração inteira (modelo, tools, schema, regras...)
@@ -125,6 +135,7 @@ kuro --json agents procedures abertura-chamado <session_id>           # estado d
 
 # Mudar um agente em produção sem risco: draft → eval → promote
 kuro --json agents promote r8 --to r8-draft --yes            # cria/atualiza o draft (cópia do prod)
+kuro --json agents promote r8-draft --to r8 --dry-run        # prévia: direção, o que muda, diff, avisos (destino mais novo)
 kuro --json agents set r8-draft instructions='["..."]'       # mexa só no draft
 kuro --json eval r8-draft -f casos.jsonl -r regras.json --compare r8   # sai com 1 se piorou
 kuro --json agents promote r8-draft --to r8 --yes            # só depois do eval passar

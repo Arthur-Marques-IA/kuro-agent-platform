@@ -6,7 +6,7 @@ import { ArrowUpRight, Layers, RefreshCw } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { errorMessage, requestJson } from "@/lib/http";
 import { formatDateTime } from "@/lib/format";
-import type { AgentRevision, PromoteResult } from "@/lib/types";
+import type { AgentRevision, PromotePreview, PromoteResult } from "@/lib/types";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -128,6 +128,9 @@ export function RevisionsPanel({ agentType }: { agentType: string }) {
                       {c.model_params?.temperature !== undefined && ` · temp ${c.model_params.temperature}`}
                       {c.tools?.length ? ` · ${c.tools.length} tool(s)` : ""}
                     </span>
+                    {revision.changed && revision.changed.length > 0 && (
+                      <span className="truncate text-xs">mudou: {revision.changed.join(", ")}</span>
+                    )}
                     <RelativeTime date={revision.created_at} className="text-[11px] text-muted-foreground" />
                   </button>
                 </li>
@@ -201,16 +204,44 @@ export function PromoteDialog({
   const [target, setTarget] = useState(suggested);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // A prévia do que seria copiado para o destino digitado; `for` diz de qual destino ela é.
+  const [preview, setPreview] = useState<{ for: string; data: PromotePreview | null; error: string | null } | null>(
+    null
+  );
+  const wanted = target.trim();
+  const current = preview?.for === wanted ? preview : null;
+
+  useEffect(() => {
+    if (!open || !wanted) return;
+    let cancelled = false;
+    // Espera a pessoa parar de digitar: cada tecla seria uma consulta de um agente que não existe.
+    const timer = setTimeout(async () => {
+      try {
+        const data = await requestJson<PromotePreview>(
+          `/api/agents/${encodeURIComponent(agentType)}/promote/preview?${new URLSearchParams({ to: wanted })}`,
+          { fallbackError: "Falha ao montar a prévia" }
+        );
+        if (!cancelled) setPreview({ for: wanted, data, error: null });
+      } catch (err) {
+        if (!cancelled) setPreview({ for: wanted, data: null, error: errorMessage(err) });
+      }
+    }, 300);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [open, agentType, wanted]);
 
   async function submit(e: FormEvent) {
     e.preventDefault();
-    if (!target.trim() || submitting) return;
+    if (!wanted || submitting || !current?.data) return;
     setSubmitting(true);
     setError(null);
     try {
       const result = await requestJson<PromoteResult>(`/api/agents/${encodeURIComponent(agentType)}/promote`, {
         method: "POST",
-        json: { to: target.trim() },
+        // `expect`: o serviço grava só se origem e destino ainda são os da prévia mostrada.
+        json: { to: wanted, expect: current.data.state_hash },
         fallbackError: "Falha ao promover",
       });
       toast({
@@ -231,7 +262,7 @@ export function PromoteDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange} size="sm">
+    <Dialog open={open} onOpenChange={onOpenChange} size="md">
       <form onSubmit={submit} noValidate>
         <DialogHeader>
           <DialogTitle>Promover configuração</DialogTitle>
@@ -250,17 +281,78 @@ export function PromoteDialog({
               data-autofocus
             />
           </Field>
+          <PromotePreviewView wanted={wanted} preview={current} />
         </DialogBody>
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={submitting}>
             Cancelar
           </Button>
-          <Button type="submit" disabled={submitting || !target.trim()}>
+          <Button type="submit" disabled={submitting || !current?.data || current.data.changed.length === 0}>
             {submitting && <Spinner />}
             Promover para {target || "…"}
           </Button>
         </DialogFooter>
       </form>
     </Dialog>
+  );
+}
+
+/** A prévia dentro do diálogo: direção por extenso, avisos, o que muda e o diff do prompt. */
+function PromotePreviewView({
+  wanted,
+  preview,
+}: {
+  wanted: string;
+  preview: { data: PromotePreview | null; error: string | null } | null;
+}) {
+  if (!wanted) return null;
+  if (!preview) {
+    return (
+      <p className="mt-3 flex items-center gap-2 text-[12px] text-muted-foreground">
+        <Spinner /> Montando a prévia…
+      </p>
+    );
+  }
+  if (!preview.data) {
+    return (
+      <p role="alert" className="mt-3 text-[12px] text-destructive">
+        {preview.error}
+      </p>
+    );
+  }
+  const { direction, warnings, changed, feedback_rules: rules, prompt_diff: diff } = preview.data;
+  return (
+    <div className="mt-3 flex flex-col gap-2 text-[12px]">
+      <p className="font-mono text-[13px] font-medium">{direction}</p>
+      {warnings.map((warning) => (
+        <p key={warning} role="alert" className="rounded-md border border-warning/40 bg-warning/10 px-2.5 py-1.5">
+          {warning}
+        </p>
+      ))}
+      <p className="text-muted-foreground">
+        {changed.length ? (
+          <>
+            Muda no destino: <span className="font-mono text-foreground">{changed.join(", ")}</span>
+          </>
+        ) : (
+          "Nada muda no destino."
+        )}
+      </p>
+      {(rules.removed.length > 0 || rules.added.length > 0) && (
+        <ul className="flex flex-col gap-0.5">
+          {rules.removed.map((rule) => (
+            <li key={`-${rule}`} className="text-destructive">
+              − regra de feedback: {rule}
+            </li>
+          ))}
+          {rules.added.map((rule) => (
+            <li key={`+${rule}`} className="text-success">
+              + regra de feedback: {rule}
+            </li>
+          ))}
+        </ul>
+      )}
+      {diff && <CodeBlock code={diff} title="diff do prompt" className="max-h-72 overflow-auto" />}
+    </div>
   );
 }

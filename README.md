@@ -87,7 +87,7 @@ Claude: [agent_promote atendimento → atendimento-draft]
 Você:   Pode publicar.
 
 Claude: [agent_promote atendimento-draft → atendimento]
-        ⚠ O Kuro pediu sua confirmação para promover. Confirma?
+        Prévia: atendimento-draft → atendimento. Muda: instructions. Sem avisos. Confirma?
 ```
 
 A mesma execução, aberta no [`kuro dash`](docs/tui.md):
@@ -101,9 +101,9 @@ O que torna isso seguro de deixar nas mãos de um agente:
 - **Teste por padrão.** Pelo MCP, `chat`, `analyze`, `tool_invoke` e `eval` rodam em `dry_run`:
   cada tool recebe o aviso de que é teste, e o run fica marcado. Evitar o efeito colateral cabe à
   tool, que decide o que simular.
-- **Operações sensíveis passam por uma pessoa.** Pelo MCP, remover, restaurar e promover pedem
-  confirmação no cliente. Se o cliente não suportar a confirmação, a tool devolve o comando da
-  CLI para a pessoa rodar.
+- **Operações sensíveis passam por uma pessoa.** Pelo MCP, remover pede confirmação no cliente
+  (se ele não suportar, a tool devolve o comando da CLI para a pessoa rodar). Promover e
+  restaurar devolvem uma prévia do que muda, que o agente mostra a você antes de confirmar.
 - **Comparação antes de publicar.** O fluxo draft → eval → promote compara a versão candidata
   com a atual, e o `eval` com `compare_with` reprova a candidata se ela ficar pior.
 

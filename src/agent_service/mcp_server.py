@@ -13,11 +13,19 @@ são recusados e tools `kind="python"` não são criadas nem alteradas por aqui.
 
 Regras de projeto:
 
-- **Toda operação que na CLI pede `--yes` pede confirmação ao usuário** por
-  elicitation do MCP (remover, restaurar, promover). A confirmação vem do cliente
-  MCP, mostrada à pessoa — não existe parâmetro que o modelo possa preencher para
-  se autoconfirmar. Cliente sem suporte a elicitation recebe erro, nunca a ação.
-  O resolver que monta a pergunta só lê; o efeito acontece só no corpo da tool.
+- **Toda operação que na CLI pede `--yes` pede confirmação ao usuário.** Remover
+  pede por elicitation do MCP: a confirmação vem do cliente MCP, mostrada à
+  pessoa — não existe parâmetro que o modelo possa preencher para se autoconfirmar.
+  Cliente sem suporte a elicitation recebe erro, nunca a ação. O resolver que monta a
+  pergunta só lê; o efeito acontece só no corpo da tool.
+- **Promover e restaurar são a exceção: dois passos, com a pergunta feita pelo agente
+  na conversa.** Há clientes que declaram elicitation e recusam sem mostrar janela
+  nenhuma, e mudar a produção não pode depender disso. `agent_promote` e
+  `agent_rollback` sem `confirm` só devolvem a prévia (o que muda, avisos) e um código;
+  o agente mostra à pessoa, pergunta, e chama de novo com o código. O código é um resumo
+  do estado lido: garante que o que se grava é o que foi mostrado, não que a pessoa foi
+  consultada — isso fica por conta do agente. As duas têm volta (revisões e histórico
+  do prompt); o que apaga de vez continua na elicitation.
 - **Chave de modelo não passa por aqui.** Cadastrar ou trocar uma credencial
   levaria a chave pelo contexto do modelo; isso fica na CLI e no console.
 - **Testes são `dry_run` por padrão** (`chat`, `analyze`, `tool_invoke`, `eval`):
@@ -31,6 +39,8 @@ As sessões de chat abertas por aqui não usam `~/.kuro/sessions.json` (o arquiv
 da CLI): `chat` devolve o `session_id`, e quem chama o repassa para continuar.
 """
 
+import difflib
+import hashlib
 import json
 import logging
 import os
@@ -46,6 +56,7 @@ from pydantic import BaseModel, Field
 
 from agent_service.cli.agents import EDITABLE_FIELDS as AGENT_FIELDS
 from agent_service.cli.agents import editable as agent_editable
+from agent_service.cli.agents import replace_in_instructions
 from agent_service.cli.chat import _coerce, collect_stream
 from agent_service.cli.client import ApiError, Client, PortBlocked, ServiceUnavailable, TlsError
 from agent_service.cli.connection import client_from_env
@@ -57,6 +68,14 @@ from agent_service.cli.tools import EDITABLE_FIELDS as TOOL_FIELDS
 MAX_TEXT = 4000
 # E a resposta inteira, em caracteres de JSON: 30 spans de 4000 caracteres passam de 100 mil.
 MAX_RESPONSE = 30_000
+
+# O diff de uma prévia é o que a pessoa aprova: ganha mais espaço que um texto comum, e
+# quando nem assim cabe a resposta diz que ele veio cortado.
+MAX_DIFF = 12_000
+DIFF_CUT = (
+    " ATENÇÃO: o diff veio cortado (`prompt_diff_truncated`). Diga à pessoa que ela está vendo só "
+    "parte da mudança e que o diff inteiro está no console ou em `kuro agents promote ... --dry-run`."
+)
 
 READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 # Só acrescenta (uma nota, um documento novo).
@@ -82,7 +101,9 @@ Fluxo seguro para mudar um agente em produção: agent_promote(origem=prod, dest
 Antes de editar, agent_get(editable=true) devolve exatamente os campos aceitos.
 chat/analyze/tool_invoke/eval rodam em dry_run por padrão (as tools sabem que é teste).
 Para continuar uma conversa, repasse o session_id que o chat devolveu.
-Remover, restaurar e promover pedem confirmação ao usuário — não tente contornar.
+Remover pede confirmação ao usuário pelo cliente — não tente contornar.
+agent_promote e agent_rollback são em dois passos: sem `confirm` devolvem a prévia (o que muda, avisos);
+mostre-a à pessoa, pergunte se pode seguir e só com o sim dela chame de novo com o `confirm`. Nunca confirme sozinho.
 Para investigar uma resposta ruim: runs_list(agent_type=...) → run_show(run_id).
 runs_list, runs_overview e procedure_funnel deixam os testes (dry_run) de fora por padrão — e o chat
 daqui é dry_run: para ver o run que você acabou de criar, use run_show(run_id), runs_list(session_id=...)
@@ -94,12 +115,6 @@ runs como casos, prontos para eval(cases=...). runs_reference grava a decisão d
 
 class Confirmacao(BaseModel):
     confirmar: bool = Field(default=False, title="Confirmar", description="Marque para executar a ação.")
-
-
-class NadaAFazer(Confirmacao):
-    """O resolver viu que a ação não mudaria nada e não perguntou. Não autoriza
-    escrita: se o estado mudou até o corpo da tool rodar, ela recusa em vez de
-    gravar sem ninguém ter confirmado."""
 
 
 def _ask(ctx: Context, cli: str, message: str) -> Elicit[Confirmacao]:
@@ -480,6 +495,42 @@ def build_server(client: Client, local_files: bool = True) -> MCPServer:
             changes = {**changes, "instructions": [changes["instructions"]]}
         return _call(client.update_agent, agent_type, changes, dry_run=dry_run)
 
+    @server.tool(annotations=OVERWRITE)
+    def agent_replace_text(
+        agent_type: AgentType,
+        old_text: Annotated[
+            str,
+            Field(
+                description="O trecho exato das instructions a trocar. Tem de aparecer uma vez só, dentro de um item."
+            ),
+        ],
+        new_text: Annotated[str, Field(description="O texto que entra no lugar (vazio apaga o trecho).")],
+        dry_run: ValidateOnly = False,
+    ) -> dict[str, Any]:
+        """Troca um trecho das instructions sem reenviar o prompt inteiro — o jeito de mudar uma
+        frase num prompt longo. Recusa se `old_text` não aparecer exatamente uma vez (inclua mais
+        texto em volta até ser único). Vira uma versão nova do prompt; prefira fazer num draft.
+        Devolve só o que mudou, não o prompt inteiro."""
+        current = _call(client.get_agent, agent_type)
+        try:
+            instructions = replace_in_instructions(current["instructions"], old_text, new_text)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+        updated = _call(client.update_agent, agent_type, {"instructions": instructions}, dry_run=dry_run)
+        index = next(i for i, (a, b) in enumerate(zip(current["instructions"], instructions)) if a != b)
+        # A posição do trecho antigo: o texto novo pode já existir antes, em outro ponto do item.
+        at = current["instructions"][index].index(old_text)
+        return {
+            "agent_type": agent_type,
+            "dry_run": dry_run,
+            "prompt_version": updated["prompt_version"],
+            "instruction_index": index,
+            # O entorno do trecho, para conferir que caiu onde devia.
+            "context": instructions[index][max(0, at - 120) : at + len(new_text) + 120],
+            "chars_before": sum(map(len, current["instructions"])),
+            "chars_after": sum(map(len, instructions)),
+        }
+
     @server.tool(annotations=READ)
     def agent_versions(
         agent_type: AgentType,
@@ -588,55 +639,103 @@ def build_server(client: Client, local_files: bool = True) -> MCPServer:
             raise ToolError(f"{agent_type} não tem a versão v{version} (disponíveis: {available})")
         return target
 
-    def _confirm_rollback(agent_type: str, version: int, ctx: Context) -> Elicit[Confirmacao] | Confirmacao:
-        target = _rollback_target(agent_type, version)
-        if _call(client.get_agent, agent_type)["instructions"] == target["instructions"]:
-            return NadaAFazer()  # nada vai mudar: não incomoda a pessoa
-        preview = "\n".join(target["instructions"])
-        return _ask(
-            ctx,
-            f"kuro agents rollback {agent_type} {version} --yes",
-            f"Restaurar as instructions da v{version} de {agent_type!r}? Vira uma versão nova.\n\n{_clip(preview, 1500)}",
-        )
-
     @server.tool(annotations=DESTRUCTIVE)
     def agent_rollback(
         agent_type: AgentType,
         version: Annotated[int, Field(description="A versão do prompt a restaurar (veja agent_versions).")],
-        ok: Annotated[Confirmacao, Resolve(_confirm_rollback)],
+        confirm: Annotated[
+            str | None,
+            Field(
+                description="O código `confirm` da prévia. Só envie depois de mostrar a prévia à pessoa e ela "
+                "responder que sim, nesta conversa. Sem ele, a tool só devolve a prévia."
+            ),
+        ] = None,
     ) -> dict[str, Any]:
-        """Reaplica as instructions de uma versão anterior do prompt (pede confirmação).
-        Não apaga histórico: grava uma versão nova com o texto antigo."""
-        asked = not isinstance(ok, NadaAFazer)
-        if asked and not ok.confirmar:
-            return {"cancelled": True}
+        """Reaplica as instructions de uma versão anterior do prompt. Não apaga histórico: grava
+        uma versão nova com o texto antigo. Em dois passos: 1) chame sem `confirm`: nada é gravado,
+        volta o diff do prompt atual para a versão escolhida e um código; 2) mostre o diff à pessoa,
+        pergunte se pode restaurar e, só com o sim dela, chame de novo com `confirm`. Nunca envie
+        `confirm` por conta própria. Se a versão já é igual ao prompt atual, responde `unchanged`."""
         target = _rollback_target(agent_type, version)
         current = _call(client.get_agent, agent_type)
         if current["instructions"] == target["instructions"]:
             return {"agent_type": agent_type, "unchanged": True, "prompt_version": current["prompt_version"]}
-        if not asked:
-            raise ToolError(f"o prompt de {agent_type} mudou durante a chamada — rode agent_rollback de novo")
+        digest = hashlib.sha256(
+            json.dumps([agent_type, version, current["instructions"], target["instructions"]], default=str).encode()
+        ).hexdigest()[:10]
+        if confirm is None:
+            diff = "\n".join(
+                difflib.unified_diff(
+                    "\n".join(current["instructions"]).splitlines(),
+                    "\n".join(target["instructions"]).splitlines(),
+                    fromfile=f"{agent_type} (hoje, prompt v{current['prompt_version']})",
+                    tofile=f"{agent_type} (depois, texto da v{version})",
+                    lineterm="",
+                )
+            )
+            return {
+                "restored": False,
+                "agent_type": agent_type,
+                "from_prompt_version": current["prompt_version"],
+                "to_version": version,
+                "prompt_diff": _clip(diff, MAX_DIFF),
+                "prompt_diff_truncated": len(diff) > MAX_DIFF,
+                "confirm": digest,
+                "next": "Nada foi gravado. Mostre o diff à pessoa, pergunte se pode restaurar e, só depois do sim "
+                "dela, chame agent_rollback de novo com este `confirm`." + (DIFF_CUT if len(diff) > MAX_DIFF else ""),
+            }
+        if confirm != digest:
+            raise ToolError(
+                f"o prompt de {agent_type} mudou desde a prévia (ou o código não é desta restauração). "
+                "Chame agent_rollback sem `confirm`, mostre a prévia nova à pessoa e pergunte de novo."
+            )
         return _call(client.update_agent, agent_type, {"instructions": target["instructions"]})
-
-    def _confirm_promote(source: str, to: str, ctx: Context) -> Elicit[Confirmacao]:
-        return _ask(
-            ctx,
-            f"kuro agents promote {source} --to {to} --yes",
-            f"Copiar a configuração de {source!r} para {to!r}? Instructions, modelo, tools, schema e regras "
-            f"de {to!r} serão substituídos (o destino é criado se não existir). Rodou o eval antes?",
-        )
 
     @server.tool(annotations=DESTRUCTIVE)
     def agent_promote(
         source: Annotated[str, Field(description="O agente de onde a configuração sai, ex.: r8-draft.")],
         to: Annotated[str, Field(description="O agente que recebe a configuração (criado se não existir), ex.: r8.")],
-        ok: Annotated[Confirmacao, Resolve(_confirm_promote)],
+        confirm: Annotated[
+            str | None,
+            Field(
+                description="O código `confirm` da prévia. Só envie depois de mostrar a prévia à pessoa e ela "
+                "responder que sim, nesta conversa. Sem ele, a tool só devolve a prévia."
+            ),
+        ] = None,
     ) -> dict[str, Any]:
-        """Copia a configuração de um agente para outro — o fluxo draft → prod (pede
-        confirmação). Para criar o draft, promova ao contrário: source=prod, to=prod-draft."""
-        if not ok.confirmar:
-            return {"cancelled": True}
-        return _call(client.promote_agent, source, to)
+        """Copia a configuração de um agente para outro — o fluxo draft → prod. Em dois passos:
+        1) chame sem `confirm`: nada é gravado, volta a prévia (direção, campos que mudam, diff
+        do prompt, avisos) e um código; 2) mostre a prévia à pessoa, pergunte se pode promover e,
+        só com o sim dela, chame de novo com `confirm`. Nunca envie `confirm` por conta própria.
+        Para criar o draft, promova ao contrário: source=prod, to=prod-draft."""
+        if confirm is None:
+            # A prévia vem da API (`GET /agents/{t}/promote/preview`): a mesma que o console e a CLI mostram.
+            preview = _call(client.promote_preview, source, to)
+            code = preview.pop("state_hash")
+            cut = len(preview.get("prompt_diff") or "") > MAX_DIFF
+            if preview.get("prompt_diff"):
+                preview["prompt_diff"] = _clip(preview["prompt_diff"], MAX_DIFF)
+            return {
+                "promoted": False,
+                **preview,
+                "prompt_diff_truncated": cut,
+                "confirm": code,
+                "next": "Nada foi gravado. Mostre à pessoa a direção, o que muda e os avisos, pergunte se pode "
+                "promover e, só depois do sim dela, chame agent_promote de novo com este `confirm`."
+                + (DIFF_CUT if cut else ""),
+            }
+        try:
+            # `expect`: o serviço só grava se origem e destino ainda são os da prévia.
+            return client.promote_agent(source, to, expect=confirm)
+        except ApiError as exc:
+            if exc.status == 409:
+                raise ToolError(
+                    "a configuração de um dos agentes mudou desde a prévia (ou o código não é desta promoção). "
+                    "Chame agent_promote sem `confirm`, mostre a prévia nova à pessoa e pergunte de novo."
+                ) from exc
+            raise _tool_error(exc) from exc
+        except ServiceUnavailable as exc:
+            raise _tool_error(exc) from exc
 
     # -- feedback (nota de regras do agente) ----------------------------------
 
@@ -705,11 +804,30 @@ def build_server(client: Client, local_files: bool = True) -> MCPServer:
     @server.tool(annotations=RUN)
     def chat(
         agent_type: AgentType,
-        message: Annotated[str, Field(description="A mensagem do usuário.")],
+        message: Annotated[
+            str | None,
+            Field(description="A mensagem do usuário. Dispensável se `events` trouxer um evento role='contact'."),
+        ] = None,
         session_id: Annotated[
             str | None, Field(description="Para continuar uma conversa: o session_id que o chat anterior devolveu.")
         ] = None,
         dependencies: Dependencies = None,
+        events: Annotated[
+            list[dict[str, Any]] | None,
+            Field(
+                description="Entrada estruturada, como no /chat: o que aconteceu desde a última resposta do agente, "
+                'em ordem. [{"role": "contact" | "human_agent" | "agent_sent" | "system", "content": "...", '
+                '"at": "2026-11-26T10:00:00-03:00"}]. Use para reproduzir uma conversa real de uma integração.'
+            ),
+        ] = None,
+        context: Annotated[
+            list[dict[str, Any]] | None,
+            Field(
+                description="Entrada estruturada, como no /chat: o contexto da sessão em blocos "
+                '[{"key": "aluno", "title": "Aluno", "content": "...", "volatile": false}]. Ausente: vale o '
+                "último enviado nesta session_id. Lista: substitui. []: limpa."
+            ),
+        ] = None,
         user_id: Annotated[str, Field(description="Quem conversa (o histórico é por user_id e session_id).")] = "mcp",
         attachments: Attachments = None,
         metadata: Metadata = None,
@@ -718,6 +836,8 @@ def build_server(client: Client, local_files: bool = True) -> MCPServer:
         """Manda uma mensagem a um agente conversacional. Sem `session_id`, começa uma
         conversa nova; para continuá-la, repasse o `session_id` devolvido.
         `dependencies` são os dados que quem integra mandaria (ex.: {"cpf": "..."}).
+        `events` e `context` são a entrada estruturada do /chat: use-os para testar um agente
+        do jeito que a integração dele chama (blocos de contexto + eventos da conversa).
         `attachments` vão direto ao modelo e ficam no histórico da conversa.
         `dry_run` (padrão true) avisa as tools de que é teste."""
         definition = _call(client.get_agent, agent_type)
@@ -725,9 +845,14 @@ def build_server(client: Client, local_files: bool = True) -> MCPServer:
             "agent_type": agent_type,
             "user_id": user_id,
             "session_id": session_id or f"mcp-{uuid.uuid4().hex[:12]}",
-            "message": message,
             "dependencies": _dependencies(definition, dependencies) or None,
         }
+        if message is None and not events:
+            raise ToolError("informe message, ou events com ao menos um evento role='contact'")
+        # Só o que foi informado: `context` ausente herda o da sessão, e [] limpa.
+        for key, value in (("message", message), ("events", events), ("context", context)):
+            if value is not None:
+                body[key] = value
         _extras(body, attachments, metadata, dry_run)
         result = _call(collect_stream, client, body)
         if result["error"]:

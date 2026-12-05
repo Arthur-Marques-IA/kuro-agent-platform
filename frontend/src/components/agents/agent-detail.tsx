@@ -150,6 +150,11 @@ export function AgentDetail({
               <Badge variant="outline">{memoryLabel(agent)}</Badge>
             )}
             <Badge variant="outline">Prompt v{agent.prompt_version}</Badge>
+            {agent.agent_version != null && (
+              <Badge variant="outline" title="Revisão da configuração inteira (prompt, modelo, tools, regras): o número que cada execução grava">
+                Config v{agent.agent_version}
+              </Badge>
+            )}
             {agent.is_seed && <Badge variant="secondary">sistema</Badge>}
             {draftOf(agent.agent_type) && <Badge variant="warning">draft</Badge>}
             <span className="ml-1 text-xs">

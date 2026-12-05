@@ -289,6 +289,11 @@ function AgentCard({
         {/* Analista é one-shot: não monta memória nenhuma. */}
         {!isAnalysis && <Badge variant="outline">{memoryLabel(agent)}</Badge>}
         <Badge variant="outline">Prompt v{agent.prompt_version}</Badge>
+        {agent.agent_version != null && (
+          <Badge variant="outline" title="Revisão da configuração inteira (prompt, modelo, tools, regras): o número que cada execução grava">
+            Config v{agent.agent_version}
+          </Badge>
+        )}
       </div>
       {draft && <DraftRow prod={agent} draft={draft} />}
       <CardFooter className="mt-auto justify-between gap-2">

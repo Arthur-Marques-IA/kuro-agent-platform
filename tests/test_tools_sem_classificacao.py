@@ -81,6 +81,28 @@ def test_api_returns_suggestion_without_saving_it_and_warns_on_apply(nome):
     assert reset["side_effect"] is None and len(reset["warnings"]) == 1
 
 
+def test_changing_a_tool_in_use_warns_with_the_agents_it_reaches(nome):
+    """O caso do R6: draft e produção usam a mesma tool; mudar a tool muda os dois na hora."""
+    from agent_service.agents.store import create_definition, delete_definition
+
+    create_tool(ToolIn(tool_name=nome, kind="api", label="Lê", config=_config("GET"), side_effect=False))
+    prod, draft = f"p{nome}", f"p{nome}-draft"
+    for agent in (prod, draft):
+        create_definition(agent_type=agent, name=agent, instructions=["Oi."], tools=[nome])
+    try:
+        # Rótulo e classificação não mudam o que o agente faz: sem aviso.
+        assert update_tool(nome, ToolUpdateIn(label="Outro rótulo"))["warnings"] == []
+        assert update_tool(nome, ToolUpdateIn(side_effect=False))["warnings"] == []
+        changed = update_tool(nome, ToolUpdateIn(description="Agora aceita quitacao_promo."))
+        assert len(changed["warnings"]) == 1
+        assert prod in changed["warnings"][0] and draft in changed["warnings"][0]
+        # Gravar de novo a mesma coisa não é mudança.
+        assert update_tool(nome, ToolUpdateIn(description="Agora aceita quitacao_promo."))["warnings"] == []
+    finally:
+        for agent in (prod, draft):
+            delete_definition(agent)
+
+
 def test_get_tool_suggests_read_for_get(nome):
     create_tool(ToolIn(tool_name=nome, kind="api", label="Lê", config=_config("GET"), side_effect=False))
     out = get_tool(nome)

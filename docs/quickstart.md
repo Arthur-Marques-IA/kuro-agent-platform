@@ -200,7 +200,9 @@ Duas coisas que o MCP faz diferente da CLI:
 
 - `chat`, `analyze`, `tool_invoke` e `eval` rodam em `dry_run` por padrão: as tools recebem o
   aviso de teste e decidem o que simular;
-- remover, restaurar e promover pedem confirmação à pessoa, e o agente não consegue pular isso.
+- remover pede confirmação à pessoa, e o agente não consegue pular isso;
+- promover e restaurar são em dois passos: o agente recebe a prévia (o que muda, avisos), mostra a
+  você e só grava depois do seu sim.
 
 Detalhes e a lista de tools em [MCP](mcp.md).
 

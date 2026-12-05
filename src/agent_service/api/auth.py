@@ -197,7 +197,9 @@ def install(app: FastAPI) -> None:
                 status_code=401,
                 content={
                     "detail": "Esta rota exige uma chave de API. Mande "
-                    "`Authorization: Bearer <chave>` ou `X-API-Key: <chave>`."
+                    "`Authorization: Bearer <chave>` ou `X-API-Key: <chave>`. Se você mandou, ela não "
+                    "chegou aqui: variável vazia, `Authorization` sem o prefixo `Bearer `, ou um proxy "
+                    "tirando o header. Chave errada daria 403."
                 },
             )
         scope = _scope_of(key)
