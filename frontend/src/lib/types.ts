@@ -559,7 +559,10 @@ export interface AgentDefinition {
   /** Checagens determinísticas avaliadas em toda execução real. */
   checks?: AgentCheck[];
   is_seed: boolean;
+  /** Versão das instructions: só muda quando o texto do prompt muda. */
   prompt_version: number;
+  /** Revisão da configuração inteira (a dos runs); `null` enquanto a atual não rodou. */
+  agent_version?: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -596,6 +599,8 @@ export type PromptVersion = Schemas["PromptVersionOut"];
 export interface AgentRevision {
   version: number;
   config_hash: string;
+  /** Campos em que esta revisão difere da anterior (vazio na primeira). */
+  changed?: string[];
   config: {
     instructions?: string[];
     model_provider?: string;
@@ -621,6 +626,19 @@ export interface PromoteResult {
   previous_version: number | null;
   agent_version: number;
   unchanged: boolean;
+}
+
+/** `GET /agents/{t}/promote/preview?to=` — o que a promoção mudaria, sem gravar. */
+export interface PromotePreview {
+  direction: string;
+  source: { agent_type: string; prompt_version: number; updated_at: string };
+  target: { agent_type: string; exists: boolean; prompt_version: number | null; updated_at: string | null };
+  changed: string[];
+  prompt_diff: string | null;
+  feedback_rules: { removed: string[]; added: string[] };
+  warnings: string[];
+  /** Vai em `expect` no promote: grava só se nada mudou desde esta prévia. */
+  state_hash: string;
 }
 
 // -- Collections (bases de conhecimento) --------------------------------

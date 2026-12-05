@@ -7,6 +7,7 @@ módulos da plataforma consomem. Tools têm CRUD próprio em `tools_routes.py`
 (`GET /tools` etc.) — aqui só se valida que os nomes em `tools` existem.
 """
 
+import difflib
 import re
 import uuid
 from datetime import datetime, timezone
@@ -26,7 +27,15 @@ from agent_service.agents.procedure_store import funnel as procedure_funnel
 from agent_service.agents.procedure_store import delete_procedures_of, get_procedure
 from agent_service.agents.response_model import ResponseSchemaError, validate_response_schema
 from agent_service.agents.registry import get_agent_with_definition
-from agent_service.agents.versions import effective_config, ensure_version, get_version, list_versions
+from agent_service.agents.versions import (
+    changed_fields,
+    config_hash,
+    effective_config,
+    ensure_version,
+    find_version,
+    get_version,
+    list_versions,
+)
 from agent_service.agents.store import (
     DefinitionNotFoundError,
     clear_feedback_note,
@@ -268,6 +277,11 @@ class AgentDefinitionOut(BaseModel):
     checks: list[CheckIn] = []
     is_seed: bool
     prompt_version: int
+    """Versão das `instructions`: só muda quando o texto do prompt muda."""
+    agent_version: int | None = None
+    """Revisão da configuração inteira (prompt, modelo, tools, schema, regras): o número que
+    cada run grava. Não é o mesmo contador de `prompt_version` — trocar uma tool sobe este e
+    não aquele. `null` enquanto a configuração atual não tiver sido registrada (nunca rodou)."""
     created_at: datetime
     updated_at: datetime
 
@@ -509,7 +523,12 @@ def _validate_tools(names: list[str], declared_dependencies: set[str]) -> None:
 
 @router.get("", response_model=list[AgentDefinitionOut])
 def list_agents() -> list[dict[str, Any]]:
-    return list_definitions()
+    return [_with_revision(d) for d in list_definitions()]
+
+
+def _with_revision(definition: dict[str, Any]) -> dict[str, Any]:
+    """Junta a revisão da configuração (`agent_version`) à definição, só lendo."""
+    return {**definition, "agent_version": find_version(definition["agent_type"], effective_config(definition))}
 
 
 @router.post("", response_model=AgentDefinitionOut, status_code=201)
@@ -543,7 +562,7 @@ def get_agent_definition(agent_type: str) -> dict[str, Any]:
     definition = get_definition(agent_type)
     if definition is None:
         raise HTTPException(status_code=404, detail=f"Agente {agent_type!r} não encontrado")
-    return definition
+    return _with_revision(definition)
 
 
 @router.put("/{agent_type}", response_model=AgentDefinitionOut)
@@ -631,11 +650,16 @@ class RevisionOut(BaseModel):
     hash da config de cada uma), schema, collection, regras de feedback..."""
     created_at: datetime
     current: bool = False
+    changed: list[str] = []
+    """Campos em que esta revisão difere da anterior (`instructions`, `tools`, `model_id`,
+    `feedback_rules`...). Vazio na primeira."""
 
 
 class PromoteIn(BaseModel):
     to: str = Field(..., min_length=1, max_length=64)
     """Agente que recebe a configuração. Se não existir, é criado."""
+    expect: str | None = None
+    """O `state_hash` da prévia: promove só se nada mudou desde então (409 se mudou)."""
 
 
 class PromoteOut(BaseModel):
@@ -685,7 +709,12 @@ def get_revisions(agent_type: str) -> list[dict[str, Any]]:
     if definition is None:
         raise HTTPException(status_code=404, detail=f"Agente {agent_type!r} não encontrado")
     current, _ = _current_revision(definition)
-    return [{**v, "current": v["version"] == current} for v in list_versions(agent_type)]
+    versions = list_versions(agent_type)  # mais recentes primeiro: a anterior é a seguinte da lista
+    older = [*versions[1:], None]
+    return [
+        {**v, "current": v["version"] == current, "changed": changed_fields(v["config"], prev and prev["config"])}
+        for v, prev in zip(versions, older)
+    ]
 
 
 @router.get("/{agent_type}/revisions/{version}", response_model=RevisionOut)
@@ -697,7 +726,128 @@ def get_revision(agent_type: str, version: int) -> dict[str, Any]:
     if revision is None:
         raise HTTPException(status_code=404, detail=f"{agent_type!r} não tem a versão {version}")
     current, _ = _current_revision(definition)
-    return {**revision, "current": revision["version"] == current}
+    previous = get_version(agent_type, version - 1)
+    return {
+        **revision,
+        "current": revision["version"] == current,
+        "changed": changed_fields(revision["config"], previous and previous["config"]),
+    }
+
+
+class PromotePreviewOut(BaseModel):
+    """O que `POST /agents/{t}/promote` faria agora, sem gravar."""
+
+    direction: str
+    """`origem → destino`, por extenso: a direção invertida é o erro mais caro daqui."""
+    source: dict[str, Any]
+    target: dict[str, Any]
+    changed: list[str]
+    """Campos do destino que mudam (`feedback_rules` incluído)."""
+    prompt_diff: str | None
+    """Diff unificado das instructions: do destino hoje para como ele fica."""
+    feedback_rules: dict[str, list[str]]
+    """Regras de feedback que o destino perde (`removed`) e ganha (`added`)."""
+    warnings: list[str]
+    state_hash: str
+    """Resumo da origem e do destino. Mande em `expect` no promote para gravar só se
+    nada mudou desde esta prévia (409 se mudou)."""
+
+
+def _promotion_parties(agent_type: str, to: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    source = get_definition(agent_type)
+    if source is None:
+        raise HTTPException(status_code=404, detail=f"Agente {agent_type!r} não encontrado")
+    if to == agent_type:
+        raise HTTPException(status_code=422, detail="Origem e destino são o mesmo agente.")
+    if not _SLUG_RE.match(to):
+        raise HTTPException(status_code=422, detail=f"Nome de agente inválido: {to!r}")
+    target = get_definition(to)
+    if target is not None:
+        source_kind = source.get("kind") or "conversational"
+        target_kind = target.get("kind") or "conversational"
+        if source_kind != target_kind and "procedural" in (source_kind, target_kind):
+            raise HTTPException(
+                status_code=422,
+                detail=f"{agent_type!r} é kind={source_kind!r} e {to!r} é kind={target_kind!r}: o tipo de um "
+                "agente procedural não muda (as conversas em andamento têm estado). Promova para um agente novo.",
+            )
+    return source, target
+
+
+def _promotion_preview(source: dict[str, Any], target: dict[str, Any] | None, to: str) -> dict[str, Any]:
+    agent_type = source["agent_type"]
+    values = {field: source.get(field) for field in _PROMOTED_FIELDS}
+    current = {field: target.get(field) for field in _PROMOTED_FIELDS} if target else None
+    changed = sorted(f for f in values if current is None or values[f] != current[f])
+
+    carries_rules = (source.get("kind") or "conversational") != "analysis"
+    source_note = get_feedback_note(agent_type) if carries_rules else None
+    target_note = get_feedback_note(to) if carries_rules and target else None
+    source_rules = [r["texto"] for r in (source_note or {}).get("rules") or []]
+    target_rules = [r["texto"] for r in (target_note or {}).get("rules") or []]
+    if source_rules != target_rules:
+        changed.append("feedback_rules")
+
+    diff = "\n".join(
+        difflib.unified_diff(
+            "\n".join((target or {}).get("instructions") or []).splitlines(),
+            "\n".join(source.get("instructions") or []).splitlines(),
+            fromfile=f"{to} (hoje)",
+            tofile=f"{to} (depois, igual a {agent_type})",
+            lineterm="",
+        )
+    )
+    warnings: list[str] = []
+    if target is None:
+        warnings.append(f"{to!r} não existe e será criado.")
+    elif not changed:
+        warnings.append(f"{to!r} já está na mesma configuração de {agent_type!r}: nada a promover.")
+    elif target["updated_at"] > source["updated_at"]:
+        warnings.append(
+            f"{to!r} foi alterado DEPOIS de {agent_type!r} ({target['updated_at']:%Y-%m-%d %H:%M} > "
+            f"{source['updated_at']:%Y-%m-%d %H:%M}): a promoção apaga o que há de mais novo em {to!r}. "
+            "Confira se a direção não está invertida."
+        )
+    return {
+        "direction": f"{agent_type} → {to}",
+        "source": {
+            "agent_type": agent_type,
+            "prompt_version": source["prompt_version"],
+            "updated_at": source["updated_at"],
+        },
+        "target": {
+            "agent_type": to,
+            "exists": target is not None,
+            "prompt_version": target["prompt_version"] if target else None,
+            "updated_at": target["updated_at"] if target else None,
+        },
+        "changed": changed,
+        "prompt_diff": diff or None,
+        "feedback_rules": {
+            "removed": [r for r in target_rules if r not in source_rules],
+            "added": [r for r in source_rules if r not in target_rules],
+        },
+        "warnings": warnings,
+        "state_hash": config_hash(
+            {
+                "source": agent_type,
+                "to": to,
+                "values": values,
+                "current": current,
+                "rules": [source_rules, target_rules],
+            }
+        ),
+    }
+
+
+@router.get("/{agent_type}/promote/preview", response_model=PromotePreviewOut)
+def preview_promotion(agent_type: str, to: str) -> dict[str, Any]:
+    """O que a promoção de `agent_type` para `to` mudaria, sem gravar: a direção, os campos,
+    o diff do prompt, as regras de feedback e os avisos — o principal, o destino ter sido
+    alterado depois da origem (direção invertida). É o que o console, a CLI e o MCP mostram
+    antes de promover."""
+    source, target = _promotion_parties(agent_type, to)
+    return _promotion_preview(source, target, to)
 
 
 @router.post("/{agent_type}/promote", response_model=PromoteOut)
@@ -708,27 +858,19 @@ def promote_agent(agent_type: str, body: PromoteIn) -> dict[str, Any]:
 
     É o fluxo draft → prod: quem integra chama sempre `r8`; as mudanças são
     feitas e avaliadas (`kuro eval`) em `r8-draft`, e só então promovidas. Para
-    criar o draft, promova ao contrário: `r8` → `r8-draft`."""
-    source = get_definition(agent_type)
-    if source is None:
-        raise HTTPException(status_code=404, detail=f"Agente {agent_type!r} não encontrado")
-    if body.to == agent_type:
-        raise HTTPException(status_code=422, detail="Origem e destino são o mesmo agente.")
-    if not _SLUG_RE.match(body.to):
-        raise HTTPException(status_code=422, detail=f"Nome de agente inválido: {body.to!r}")
+    criar o draft, promova ao contrário: `r8` → `r8-draft`.
+
+    Com `expect` (o `state_hash` de `GET .../promote/preview`), só grava se a origem
+    e o destino ainda são os da prévia; senão, 409."""
+    source, target = _promotion_parties(agent_type, body.to)
+    if body.expect is not None and body.expect != _promotion_preview(source, target, body.to)["state_hash"]:
+        raise HTTPException(
+            status_code=409,
+            detail=f"{agent_type!r} ou {body.to!r} mudou desde a prévia: veja a prévia de novo antes de promover.",
+        )
     source_version, source_hash = _current_revision(source)
     values = {field: source.get(field) for field in _PROMOTED_FIELDS}
 
-    target = get_definition(body.to)
-    if target is not None:
-        source_kind = source.get("kind") or "conversational"
-        target_kind = target.get("kind") or "conversational"
-        if source_kind != target_kind and "procedural" in (source_kind, target_kind):
-            raise HTTPException(
-                status_code=422,
-                detail=f"{agent_type!r} é kind={source_kind!r} e {body.to!r} é kind={target_kind!r}: o tipo de um "
-                "agente procedural não muda (as conversas em andamento têm estado). Promova para um agente novo.",
-            )
     previous_version: int | None = None
     if target is None:
         create_definition(agent_type=body.to, name=source["name"], **values)

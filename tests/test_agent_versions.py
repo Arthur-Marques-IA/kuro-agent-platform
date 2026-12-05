@@ -2,6 +2,7 @@
 o custo estimado das execuções."""
 
 import asyncio
+import time
 from contextlib import aclosing
 from uuid import uuid4
 
@@ -14,11 +15,12 @@ from agent_service.agents.registry import get_agent_with_definition
 from agent_service.agents.store import (
     create_definition,
     delete_definition,
+    get_definition,
     get_feedback_note,
     save_feedback_note,
     update_definition,
 )
-from agent_service.api.agents_routes import PromoteIn, get_revisions, promote_agent
+from agent_service.api.agents_routes import PromoteIn, get_revisions, preview_promotion, promote_agent
 from agent_service.api.observability_routes import get_run_trace
 from agent_service.models.pricing import estimate_cost
 from agent_service.observability import trace_store, tracing
@@ -103,6 +105,88 @@ def test_promote_carries_feedback_rules_and_keeps_the_target_history():
         assert note["rules"] == [] and note["version"] == 2  # a v1 continua para voltar
     finally:
         delete_definition(prod)
+        delete_definition(draft)
+
+
+def test_agent_carries_both_versions_and_revisions_say_what_changed(agente):
+    """Prompt e configuração têm contadores diferentes: os dois saem juntos, e cada
+    revisão diz o que mudou em relação à anterior."""
+    from agent_service.api.agents_routes import get_agent_definition, list_agents
+
+    get_agent_with_definition(agente)  # registra a revisão 1
+    update_definition(agente, model_id="gemini-2.5-pro")
+    assert (
+        get_agent_definition(agente)["agent_version"] is None
+    )  # a config nova ainda não rodou; listar não gasta número
+    get_agent_with_definition(agente)
+    update_definition(agente, instructions=["Texto novo."])
+    get_agent_with_definition(agente)
+
+    shown = get_agent_definition(agente)
+    assert (shown["prompt_version"], shown["agent_version"]) == (2, 3)
+    assert next(a for a in list_agents() if a["agent_type"] == agente)["agent_version"] == 3
+    revisions = get_revisions(agente)
+    assert [(r["version"], r["changed"]) for r in revisions] == [(3, ["instructions"]), (2, ["model_id"]), (1, [])]
+
+
+def test_promote_preview_shows_what_changes_and_writes_nothing(agente):
+    draft = f"{agente}-draft"
+    promote_agent(agente, PromoteIn(to=draft))
+    before = get_definition(agente)
+    update_definition(draft, instructions=["Decida.", "Regra nova."], model_id="gemini-2.5-pro")
+    try:
+        preview = preview_promotion(draft, to=agente)
+        assert preview["direction"] == f"{draft} → {agente}"
+        assert preview["changed"] == ["instructions", "model_id"]
+        assert "+Regra nova." in preview["prompt_diff"]
+        assert preview["warnings"] == [] and preview["target"]["exists"] is True
+        assert get_definition(agente) == before
+    finally:
+        delete_definition(draft)
+
+
+def test_promote_preview_warns_when_the_target_is_newer(agente):
+    """O caso do R6: prod → draft por cima de um draft editado depois."""
+    draft = f"{agente}-draft"
+    promote_agent(agente, PromoteIn(to=draft))
+    time.sleep(1.1)  # no SQLite dos testes o updated_at tem resolução de segundo
+    update_definition(draft, instructions=["Regra que seria perdida."])
+    try:
+        back = preview_promotion(agente, to=draft)
+        assert len(back["warnings"]) == 1 and "DEPOIS" in back["warnings"][0]
+        assert "-Regra que seria perdida." in back["prompt_diff"]
+        assert preview_promotion(draft, to=agente)["warnings"] == []
+    finally:
+        delete_definition(draft)
+
+
+def test_promote_preview_lists_feedback_rules_the_target_loses():
+    prod, draft = f"conv-{uuid4().hex[:6]}", f"conv-{uuid4().hex[:6]}"
+    create_definition(agent_type=prod, name="Prod", instructions=["Oi."])
+    create_definition(agent_type=draft, name="Draft", instructions=["Oi."])
+    save_feedback_note(draft, [{"id": "r1", "texto": "confirme o CPF"}])
+    try:
+        back = preview_promotion(prod, to=draft)
+        assert back["changed"] == ["feedback_rules"]
+        assert back["feedback_rules"] == {"removed": ["confirme o CPF"], "added": []}
+    finally:
+        delete_definition(prod)
+        delete_definition(draft)
+
+
+def test_promote_with_expect_refuses_a_stale_preview(agente):
+    draft = f"{agente}-draft"
+    promote_agent(agente, PromoteIn(to=draft))
+    update_definition(draft, instructions=["Primeira mudança."])
+    try:
+        seen = preview_promotion(draft, to=agente)["state_hash"]
+        update_definition(draft, instructions=["Mudou depois da prévia."])
+        with pytest.raises(HTTPException) as exc:
+            promote_agent(draft, PromoteIn(to=agente, expect=seen))
+        assert exc.value.status_code == 409
+        fresh = preview_promotion(draft, to=agente)["state_hash"]
+        assert promote_agent(draft, PromoteIn(to=agente, expect=fresh))["unchanged"] is False
+    finally:
         delete_definition(draft)
 
 

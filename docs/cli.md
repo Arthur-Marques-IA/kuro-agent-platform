@@ -103,10 +103,22 @@ kuro> /agents
 uv run kuro agents apply -f suporte.json        # cria ou atualiza a partir de um arquivo
 uv run kuro agents edit suporte                 # abre a definição no seu $EDITOR e salva o que mudar
 uv run kuro agents set suporte num_history_runs=5 tools='["cep"]'   # muda só esses campos
+uv run kuro agents replace suporte --old "frase antiga" --new "frase nova"   # troca um trecho do prompt
 uv run kuro agents versions suporte             # histórico do prompt
 uv run kuro agents rollback suporte 3           # volta as instructions para as da v3
 uv run kuro agents revisions suporte            # versões da configuração inteira (a atual marcada)
 ```
+
+`agents replace` existe para prompts longos: em vez de reenviar o texto inteiro para mudar uma
+frase, você diz o trecho exato e o que entra no lugar. Ele recusa se o trecho não aparecer
+**exatamente uma vez** (zero: o texto mudou ou foi copiado errado; mais de uma: é ambíguo), e o
+trecho precisa caber num item da lista de `instructions`. `--dry-run` valida sem gravar.
+
+Um agente tem **dois números de versão**, e eles não andam juntos. `prompt` é a versão das
+`instructions` e só sobe quando o texto muda. `config` é a revisão da configuração inteira (prompt,
+modelo, tools, schema, regras de feedback) e é o `agent_version` que cada run grava. Trocar o modelo
+ou a config de uma tool sobe o `config` e não o `prompt`. `agents list` mostra os dois, e `agents
+revisions` tem a coluna `mudou`, com os campos em que cada revisão difere da anterior.
 
 **Mudar com segurança: draft, eval e promote** (agentes `analysis`)
 
@@ -114,8 +126,15 @@ uv run kuro agents revisions suporte            # versões da configuração int
 uv run kuro agents promote r8 --to r8-draft --yes         # cria/atualiza o draft a partir do prod
 uv run kuro agents set r8-draft model_id=gemini-2.5-pro   # mexe só no draft
 uv run kuro eval r8-draft -f casos.jsonl -r regras.json --compare r8   # sai com 1 se piorou
+uv run kuro agents promote r8-draft --to r8 --dry-run     # só a prévia: direção, o que muda, diff, avisos
 uv run kuro agents promote r8-draft --to r8 --yes         # publica
 ```
+
+Sem `--yes`, o `promote` mostra a prévia antes de perguntar: a direção por extenso (`r8-draft →
+r8`), os campos que mudam, as regras de feedback que o destino perde e ganha e o diff do prompt.
+O aviso que importa é o de **destino alterado depois da origem**: promover `r8 → r8-draft` por cima
+de um draft já editado apaga a edição. A confirmação grava só o que foi mostrado; se algo mudou
+nesse meio-tempo, o serviço responde 409 e você vê a prévia de novo.
 
 O dataset é JSONL, um caso por linha: `{"id", "input", "dependencies", "expected"}`.
 A comparação é determinística, campo a campo (objetos viram caminhos como
@@ -252,5 +271,6 @@ que nada fica esperando resposta. As receitas estão em **[AGENTS.md](../AGENTS.
 
 Para um agente que fala MCP, como o Claude Code, o caminho mais direto é o
 **[servidor MCP](mcp.md)** (`kuro-mcp`). Ele expõe as mesmas operações como tools
-tipadas, sem o agente montar comandos nem interpretar o stdout. Nele, remover,
-restaurar e promover pedem confirmação à pessoa, em vez de aceitar um `--yes`.
+tipadas, sem o agente montar comandos nem interpretar o stdout. Nele, remover
+pede confirmação à pessoa, em vez de aceitar um `--yes`, e promover e restaurar devolvem
+uma prévia que o agente mostra à pessoa antes de confirmar.

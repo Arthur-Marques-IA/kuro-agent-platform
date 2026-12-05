@@ -166,8 +166,14 @@ class Client:
             "GET", f"/agents/{agent_type}/procedures", params={"include_dry_run": "true"} if include_dry_run else None
         )
 
-    def promote_agent(self, agent_type: str, to: str) -> dict[str, Any]:
-        return self._request("POST", f"/agents/{agent_type}/promote", json={"to": to})
+    def promote_preview(self, agent_type: str, to: str) -> dict[str, Any]:
+        """O que a promoção mudaria, sem gravar (direção, campos, diff, avisos, `state_hash`)."""
+        return self._request("GET", f"/agents/{agent_type}/promote/preview", params={"to": to})
+
+    def promote_agent(self, agent_type: str, to: str, *, expect: str | None = None) -> dict[str, Any]:
+        """`expect` é o `state_hash` da prévia: 409 se origem ou destino mudou desde então."""
+        body = {"to": to} if expect is None else {"to": to, "expect": expect}
+        return self._request("POST", f"/agents/{agent_type}/promote", json=body)
 
     def integration(self, agent_type: str) -> dict[str, Any]:
         """Contrato pronto pra quem vai chamar o agente de outro módulo."""

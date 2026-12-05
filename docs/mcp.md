@@ -112,7 +112,7 @@ claude mcp add --transport http kuro https://kuro.suaempresa.com/mcp -s user --h
 
 Só com certificado público: o Claude Code não confia na CA própria do profile `ip`, e por HTTP puro
 a chave iria em texto claro. O serviço precisa rodar com **um worker** só (o padrão do compose),
-porque a confirmação de remover e promover volta para a mesma sessão.
+porque a confirmação de remover volta para a mesma sessão.
 
 **Sem domínio próprio**, um DNS curinga dá o certificado público do mesmo jeito:
 `KURO_API_DOMAIN=203-0-113-10.sslip.io` (o IP da VPS com hífens) e
@@ -195,7 +195,7 @@ subiu; quem confirma que ele alcança o serviço é a tool `health`.
 | Área | Tools |
 |---|---|
 | Diagnóstico e modelos | `health`, `providers_list`, `provider_models`, `credentials_list`, `credentials_test` |
-| Agentes | `agents_list`, `agent_get`, `agent_apply`, `agent_set`, `agent_versions`, `agent_revisions`, `agent_integration`, `agents_export`, `agent_rollback`\*, `agent_promote`\*, `agent_delete`\* |
+| Agentes | `agents_list`, `agent_get`, `agent_apply`, `agent_set`, `agent_replace_text`, `agent_versions`, `agent_revisions`, `agent_integration`, `agents_export`, `agent_rollback`†, `agent_promote`†, `agent_delete`\* |
 | Executar | `chat`, `analyze`, `eval`, `tool_invoke` |
 | Feedback | `feedback_show`, `feedback_versions`, `feedback_send`, `feedback_remove`, `feedback_rollback`, `feedback_clear`\* |
 | Tools | `tools_list`, `tool_get`, `tool_catalog`, `tool_apply`, `tool_invoke`, `tool_delete`\* |
@@ -205,7 +205,8 @@ subiu; quem confirma que ele alcança o serviço é a tool `health`.
 | Conversas | `sessions_list`, `session_show`, `session_delete`\* |
 | Bases de conhecimento | `collections_list`, `collection_get`, `collection_embedders`, `collection_create`, `collection_set`, `collection_versions`, `collection_docs`, `collection_search`, `collection_add`, `collection_edit_doc`, `collection_doc_revisions`, `collection_retest`, `collection_reindex`, `collection_rm_doc`\*, `collection_add_site`, `collection_sources`, `collection_sync_site`, `collection_rm_site`\* |
 
-\* Pede confirmação ao usuário (ver abaixo).
+\* Pede confirmação ao usuário pelo cliente MCP (ver abaixo).
+† Em dois passos: prévia, pergunta do agente à pessoa e confirmação (ver abaixo).
 
 O fluxo seguro para mudar um agente em produção é o mesmo da CLI, e o servidor o descreve ao
 cliente nas instruções de conexão:
@@ -213,7 +214,8 @@ cliente nas instruções de conexão:
 1. `agent_promote(source="r8", to="r8-draft")` cria o draft como cópia da produção;
 2. `agent_set` / `agent_apply` no draft;
 3. `eval(agent_type="r8-draft", cases_file="casos.jsonl", compare_with="r8")` — veja `verdict.ok`;
-4. `agent_promote(source="r8-draft", to="r8")`, que pede confirmação.
+4. `agent_promote(source="r8-draft", to="r8")` devolve a prévia; o agente mostra à pessoa, pergunta e,
+   com o sim, chama de novo com o `confirm`.
 
 No modo shadow, o dataset do passo 3 sai das próprias execuções, também sem deixar o MCP:
 
@@ -227,16 +229,82 @@ Num agente `analysis` sem legado, a referência vem de um humano: `run_feedback(
 comment=..., reference={...})` grava o 👎 e a saída correta, e o run entra no `runs_export` do mesmo
 jeito. `run_related(run_id)` mostra os runs do mesmo fluxo (mesmo `ciclo_id`, por padrão) em ordem.
 
+## Testar como a integração chama
+
+`chat` aceita a entrada estruturada do `/chat`, além de `message`:
+
+- `events`: o que aconteceu desde a última resposta do agente, em ordem
+  (`[{"role": "contact", "content": "...", "at": "..."}]`). Com um evento `contact`, `message` é
+  dispensável.
+- `context`: o contexto da sessão em blocos (`[{"key", "title", "content", "volatile"}]`). Ausente,
+  vale o último enviado na mesma `session_id`; uma lista substitui; `[]` limpa.
+
+É o jeito de reproduzir, em `dry_run`, uma conversa de um agente que roda com contexto em blocos
+(configuração, cliente, dívida) e mensagens como eventos, sem escrever um script do lado da
+integração. O formato completo está em [integracao.md](integracao.md).
+
+O `eval` continua só para agentes `kind="analysis"`: um agente conversacional ainda não tem
+avaliação por dataset.
+
+## Editar um prompt longo
+
+`agent_replace_text(agent_type, old_text, new_text)` troca um trecho das `instructions` sem
+reenviar o prompt inteiro, e devolve só o entorno do trecho trocado. Recusa se `old_text` não
+aparecer exatamente uma vez. `agent_set` com `instructions` continua valendo para reescrever tudo.
+
+`agents_list` e `agent_get` trazem `prompt_version` (só as instructions) e `agent_version` (a
+configuração inteira, o número dos runs). `agent_revisions` traz `changed`: os campos em que cada
+revisão difere da anterior.
+
+## Tools são compartilhadas
+
+Uma tool é uma só para todos os agentes que a usam. `tool_apply` numa tool usada por `r8` e por
+`r8-draft` muda os dois na hora, e cada um ganha uma revisão de configuração nova sem passar por
+promoção. A resposta traz `warnings` com os agentes atingidos. Para testar uma mudança de tool só no
+draft, use nele uma cópia da tool com outro nome. Antes de promover, aplique a mudança na tool
+original e volte o draft para ela: a promoção copia a lista de `tools`, então promover com a cópia
+levaria a cópia (e o nome novo, que aparece no prompt e nos traces) para a produção. Versão de tool
+por agente, promovida junto com ele, ainda não existe.
+
 ## Confirmação do usuário
 
 Toda operação que na CLI exige `--yes` exige, aqui, **confirmação da pessoa**: remover agente,
 tool, conversa ou documento, restaurar uma versão do prompt, promover e zerar a nota de feedback.
-O servidor pede pelo próprio cliente MCP (*elicitation*), que mostra a pergunta à pessoa e devolve
-a resposta. Recusar ou cancelar não envia nada ao serviço.
 
-Não existe parâmetro que o modelo possa preencher para se autoconfirmar. Se o cliente MCP não
-suporta elicitation, a tool falha e devolve o comando equivalente da CLI (ex.:
+**Remover e zerar a nota:** o servidor pede pelo próprio cliente MCP (*elicitation*), que
+mostra a pergunta à pessoa e devolve a resposta. Recusar ou cancelar não envia nada ao serviço.
+Nessas tools não existe parâmetro que o modelo possa preencher para se autoconfirmar. Se o cliente
+MCP não suporta elicitation, a tool falha e devolve o comando equivalente da CLI (ex.:
 `kuro agents delete suporte --yes`), para a própria pessoa rodar no terminal.
+
+**Promover (`agent_promote`) e restaurar (`agent_rollback`) são em dois passos**, e quem pergunta é
+o agente, na conversa. Há clientes que declaram elicitation e recusam sem mostrar janela nenhuma, e
+mudar a produção não pode travar nisso. As duas têm volta (revisões e histórico do prompt); o que
+apaga de vez continua na confirmação do cliente. Na promoção:
+
+A prévia é a de `GET /agents/{t}/promote/preview`, a mesma que o console e a CLI mostram, e o
+`confirm` vai ao serviço como `expect`: é ele quem recusa (409) se algo mudou.
+
+1. `agent_promote(source, to)` sem `confirm` não grava nada. Devolve `direction` (`origem → destino`),
+   `changed` (os campos que mudam no destino), `prompt_diff`, `feedback_rules` (as regras de feedback que
+   o destino perde e ganha), `warnings` e um código `confirm`.
+   O aviso mais importante: o destino foi alterado **depois** da origem, sinal de direção invertida
+   (promover `r8` → `r8-draft` por cima de um draft já editado).
+2. O agente mostra a prévia à pessoa e pergunta. Com o sim, chama `agent_promote(source, to,
+   confirm="...")`. Se a origem ou o destino mudou desde a prévia, o código não vale mais e a tool
+   pede uma prévia nova.
+
+`agent_rollback(agent_type, version)` segue o mesmo desenho: sem `confirm` devolve `prompt_diff` (do
+prompt atual para o texto da versão escolhida) e o código; com o `confirm`, grava. Se a versão já é
+igual ao prompt atual, responde `unchanged` sem pedir nada.
+
+O diff vem inteiro até 12 mil caracteres. Acima disso ele é cortado, a resposta traz
+`prompt_diff_truncated: true` e a instrução ao agente passa a dizer que a pessoa viu só parte; o
+diff completo está no console e em `kuro agents promote ... --dry-run`.
+
+O código garante que se grava exatamente o estado que gerou a prévia. Ele **não** prova que a pessoa foi
+consultada: isso depende de o agente seguir a instrução. Se você precisa dessa garantia, use a CLI
+(`kuro agents promote ... --yes`, `kuro agents rollback ... --yes`) ou o console.
 
 Editar um agente (`agent_set`, `agent_apply`), uma tool (`tool_apply`) ou as regras de feedback não
 pede confirmação, como na CLI: tem histórico e versão para voltar. Isso inclui editar direto o

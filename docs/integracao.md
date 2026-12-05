@@ -570,7 +570,10 @@ kuro --json agents apply -f agentes/
 ```
 
 Se fizer pela API, trate os status separadamente: **401** é chave ausente, **403** é chave inválida
-ou sem escopo admin, e só **404** quer dizer que o item não existe. Tratar "qualquer coisa que não
+ou sem escopo admin, e só **404** quer dizer que o item não existe. Um **401 com a chave configurada**
+quer dizer que ela não chegou ao serviço: a variável está vazia no ambiente do script, o header tem
+outro nome ou formato (vale `Authorization: Bearer <chave>`, com o prefixo `Bearer `, ou
+`X-API-Key: <chave>`), ou um proxy no caminho remove o `Authorization`. Trocar a chave não resolve esse caso; chave errada ou vencida dá 403. Tratar "qualquer coisa que não
 seja 200" como "não existe" esconde erro de autenticação e tenta criar o que já existe.
 
 ## 7. Mudar um agente sem risco: draft → eval → promote

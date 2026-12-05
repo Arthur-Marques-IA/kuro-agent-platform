@@ -156,6 +156,27 @@ def ensure_version(agent_type: str, config: dict[str, Any]) -> tuple[int, str]:
     raise RuntimeError(f"Não foi possível registrar a versão da configuração de {agent_type!r}")
 
 
+def find_version(agent_type: str, config: dict[str, Any]) -> int | None:
+    """A versão desta configuração, se ela já foi registrada — sem criar nenhuma.
+
+    É o que as listagens usam: mostrar o número não pode, por si só, gastar um número
+    (uma configuração que nunca rodou nem foi consultada em `revisions` fica sem versão)."""
+    with get_db().db_engine.connect() as conn:
+        return conn.execute(
+            select(agent_versions.c.version).where(
+                agent_versions.c.agent_type == agent_type, agent_versions.c.config_hash == config_hash(config)
+            )
+        ).scalar()
+
+
+def changed_fields(config: dict[str, Any], previous: dict[str, Any] | None) -> list[str]:
+    """Os campos em que uma revisão difere da anterior (`[]` na primeira). `tools` aparece
+    também quando só a config de uma tool mudou: ela entra na revisão pelo hash."""
+    if previous is None:
+        return []
+    return sorted(k for k in config.keys() | previous.keys() if config.get(k) != previous.get(k))
+
+
 def list_versions(agent_type: str) -> list[dict[str, Any]]:
     with get_db().db_engine.connect() as conn:
         rows = conn.execute(

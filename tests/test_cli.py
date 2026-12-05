@@ -632,6 +632,47 @@ def test_cli_without_kuro_api_key_uses_admin_key_from_env_file(api, env_da_pasta
     assert calls[-1].headers["authorization"] == "Bearer chave-explicita"
 
 
+def test_agents_replace_changes_one_passage_and_refuses_an_ambiguous_one(api):
+    routes, calls = api
+    agent = {"agent_type": "r6", "instructions": ["Cabeçalho.", "Escopo: quitacao. Fim."], "prompt_version": 12}
+    routes[("GET", "/agents/r6")] = httpx.Response(200, json=agent)
+    routes[("PUT", "/agents/r6")] = httpx.Response(200, json={**agent, "prompt_version": 13})
+
+    done = _run("--json", "agents", "replace", "r6", "--old", "quitacao.", "--new", "quitacao_promo.")
+    assert done.exit_code == 0, done.stderr
+    assert json.loads(calls[-1].content) == {"instructions": ["Cabeçalho.", "Escopo: quitacao_promo. Fim."]}
+
+    before = len(calls)
+    ambiguous = _run("--json", "agents", "replace", "r6", "--old", ".", "--new", "!")
+    assert ambiguous.exit_code == 2 and "vezes" in ambiguous.stderr
+    assert all(c.method == "GET" for c in calls[before:])
+
+
+def test_agents_promote_dry_run_shows_the_preview_and_writes_nothing(api):
+    routes, calls = api
+    preview = {
+        "direction": "r6 → r6-draft",
+        "source": {"agent_type": "r6", "prompt_version": 12},
+        "target": {"agent_type": "r6-draft", "exists": True, "prompt_version": 13},
+        "changed": ["instructions"],
+        "prompt_diff": "-Regra nova.",
+        "feedback_rules": {"removed": ["Confirme o CPF."], "added": []},
+        "warnings": ["'r6-draft' foi alterado DEPOIS de 'r6'"],
+        "state_hash": "abc123def456",
+    }
+    routes[("GET", "/agents/r6/promote/preview")] = httpx.Response(200, json=preview)
+    routes[("POST", "/agents/r6/promote")] = httpx.Response(200, json={"unchanged": False})
+
+    as_json = _run("--json", "agents", "promote", "r6", "--to", "r6-draft", "--dry-run")
+    assert as_json.exit_code == 0, as_json.stderr
+    assert json.loads(as_json.output)["warnings"] == preview["warnings"]
+    assert calls[-1].url.params["to"] == "r6-draft"
+
+    text = _run("agents", "promote", "r6", "--to", "r6-draft", "--dry-run").output
+    assert "r6 → r6-draft" in text and "DEPOIS" in text and "Confirme o CPF." in text and "-Regra nova." in text
+    assert all(c.method == "GET" for c in calls)
+
+
 def test_unauthorized_says_where_the_key_comes_from(api, monkeypatch):
     routes, _ = api
     routes[("GET", "/agents")] = httpx.Response(401, json={"detail": "Esta rota exige uma chave de API."})
